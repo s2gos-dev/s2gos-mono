@@ -1,4 +1,4 @@
-"""The S2GOS free tier demo: browse precalculated results."""
+"""The S2GOS standard tier demo: browse precalculated results."""
 
 import logging
 import os
@@ -161,14 +161,14 @@ def _aoi_field(site: str) -> Any:
 
 @registry.process(
     id="observation-simulation-demo",
-    title="Reference-site observation simulations (free tier)",
+    title="Reference-site observation simulations (standard tier)",
     description=(
         "Returns pre-computed S2GOS radiative-transfer simulation results for one of "
         "five reference sites (Gobabeb, Frascati, Pisa, Jaén, Patagonia NP), a season "
         "(December or June) and an instrument (Sentinel-2 MSI, HYPSTAR-XR, or an "
         "oblique aerial RGB camera). No new simulation is run and the area of interest "
         "is fixed per site: this is a browse-only demonstration of what the full, paid S2GOS "
-        "service produces, offered as the free-tier entry point. "
+        "service produces, offered as the standard-tier entry point. "
     ),
     outputs={
         "dataset": Field(
@@ -409,7 +409,7 @@ def plot_bands(outputs, figsize=None, columns: int = 2):
     """Draw the ``brf_srf`` map of every band, one panel per band.
 
     Args:
-        outputs: A free-tier result -- JobResults, its .root dict, or just the dataset mapping.
+        outputs: A standard-tier result -- JobResults, its .root dict, or just the dataset mapping.
         figsize: Figure size in inches. Defaults to 5 inches per panel.
         columns: Panels per row.
     """
@@ -514,7 +514,7 @@ def true_color(outputs, figsize=(8, 8)):
     """Draw a banded result as a true-colour composite: B4/B3/B2 as red/green/blue.
 
     Args:
-        outputs: A free-tier result -- JobResults, its .root dict, or just the dataset mapping.
+        outputs: A standard-tier result -- JobResults, its .root dict, or just the dataset mapping.
         figsize: Figure size in inches.
     """
     import matplotlib.pyplot as plt
@@ -539,7 +539,7 @@ def plot_hypstar(outputs, figsize=(9, 4.5)):
     """Draw a HYPSTAR result: hemispherical-conical reflectance against wavelength.
 
     Args:
-        outputs: A free-tier result -- JobResults, its .root dict, or just the dataset reference.
+        outputs: A standard-tier result -- JobResults, its .root dict, or just the dataset reference.
         figsize: Figure size in inches.
     """
     import matplotlib.pyplot as plt
@@ -566,7 +566,7 @@ def show_rgb_image(outputs, figsize=(12, 6.75)):
     """Draw the rendered image of an RGB camera result.
 
     Args:
-        outputs: A free-tier result -- JobResults, its .root dict, or just the image reference.
+        outputs: A standard-tier result -- JobResults, its .root dict, or just the image reference.
         figsize: Figure size in inches, 16:9 to match the camera film.
     """
     import matplotlib.pyplot as plt
@@ -575,7 +575,7 @@ def show_rgb_image(outputs, figsize=(12, 6.75)):
     ref = _as_ref(image)
     if ref is None:
         raise ValueError(
-            "show_rgb_image() needs a whole free-tier result or its image reference, "
+            "show_rgb_image() needs a whole standard-tier result or its image reference, "
             "and only the RGB camera runs render an image."
         )
 
