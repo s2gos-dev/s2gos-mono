@@ -11,12 +11,13 @@ from s2gos_utils.coordinates import CoordinateSystem
 from s2gos_utils.io import PathRef, exists, open_dataset, to_upath
 from shapely import to_wkt
 
+from .plots import _band_centres
 from .registry import registry
 
 logger = logging.getLogger(__name__)
 
 #: The precalculated results on OVH Object Storage, read through credential ``s3ovh``.
-_DEFAULT_BASE = "s3://s2gos-output/free_tier"
+_DEFAULT_BASE = "s3://s2gos-output/free_tier_v2"
 _DEFAULT_CID = "s3ovh"
 
 # The default cid belongs to the default base only: overriding S2GOS_DEMO_RESULTS
@@ -40,9 +41,6 @@ _AerosolDataset = Literal[
     "govaerts_2021-desert-extrapolated",
 ]
 
-#: The 13 MSI bands, spelled as in the store names.
-_MSI_BANDS = ("1", "2", "3", "4", "5", "6", "7", "8", "8a", "9", "10", "11", "12")
-
 
 class ReferenceSite(NamedTuple):
     """One reference site: its results folder, display name, ROI and overpasses."""
@@ -52,12 +50,13 @@ class ReferenceSite(NamedTuple):
     lat: float
     lon: float
     size_km: float
-    #: UTC sensing time of the Sentinel-2 overpass simulated, per season.
+    #: Name prefix of the simulated Sentinel-2 L1C product per season, which carries the
+    #: UTC sensing time of the tile the sun was computed for.
     overpasses: dict[str, str]
 
 
-#: Every reference site. Overpass times are from
-#: ``scripts/s2_overpass_true_color/overpasses.json``.
+#: Every reference site. Product prefixes are the names of the precalculated Sentinel-2
+#: L1C products, which carry the UTC sensing time of each overpass.
 SITES: dict[str, ReferenceSite] = {
     "Gobabeb": ReferenceSite(
         folder="gobabeb",
@@ -65,7 +64,10 @@ SITES: dict[str, ReferenceSite] = {
         lat=-23.6015417,
         lon=15.1258696,
         size_km=10.0,
-        overpasses={"June": "2025-06-22T08:45", "December": "2025-12-19T08:52"},
+        overpasses={
+            "June": "S2B_MSIL1C_20250622T091711",
+            "December": "S2B_MSIL1C_20251219T091708",
+        },
     ),
     "Frascati": ReferenceSite(
         folder="frascati",
@@ -73,7 +75,10 @@ SITES: dict[str, ReferenceSite] = {
         lat=41.8210,
         lon=12.5700,
         size_km=20.0,
-        overpasses={"June": "2025-06-20T10:00", "December": "2025-12-27T10:04"},
+        overpasses={
+            "June": "S2A_MSIL1C_20250620T100925",
+            "December": "S2A_MSIL1C_20251227T100932",
+        },
     ),
     "Pisa": ReferenceSite(
         folder="pisa",
@@ -81,7 +86,10 @@ SITES: dict[str, ReferenceSite] = {
         lat=43.7320,
         lon=10.3500,
         size_km=15.0,
-        overpasses={"June": "2025-06-23T10:10", "December": "2025-12-13T10:13"},
+        overpasses={
+            "June": "S2A_MSIL1C_20250623T101857",
+            "December": "S2B_MSIL1C_20251213T101840",
+        },
     ),
     "Jaén": ReferenceSite(
         folder="jaen",
@@ -89,7 +97,10 @@ SITES: dict[str, ReferenceSite] = {
         lat=37.78802,
         lon=-3.778123,
         size_km=10.0,
-        overpasses={"June": "2025-06-21T10:56", "December": "2025-12-18T11:03"},
+        overpasses={
+            "June": "S2B_MSIL1C_20250621T111051",
+            "December": "S2B_MSIL1C_20251218T111048",
+        },
     ),
     "PNP": ReferenceSite(
         folder="pnp",
@@ -97,7 +108,10 @@ SITES: dict[str, ReferenceSite] = {
         lat=-46.9097,
         lon=-72.4500,
         size_km=10.0,
-        overpasses={"June": "2025-06-28T14:27", "December": "2024-12-25T14:27"},
+        overpasses={
+            "June": "S2B_MSIL1C_20250628T144555",
+            "December": "S2A_MSIL1C_20241225T144554",
+        },
     ),
 }
 
@@ -114,14 +128,11 @@ ROI_WKT: dict[str, str] = {
 
 def _results(site: ReferenceSite, season: str) -> dict[str, dict]:
     """The results of one overpass, keyed by instrument."""
-    root = f"{site.folder}/{season.lower()}"
-    acquired = site.overpasses[season]
+    root, product = f"{site.folder}/{season.lower()}", site.overpasses[season]
+    acquired = datetime.strptime(product.split("_")[2], "%Y%m%dT%H%M%S").isoformat()
     results = {
         "msi": {
-            "bands": {
-                f"B{band.upper()}": f"{root}/MSI/{site.folder}_sentinel2_s2-{band}.zarr"
-                for band in _MSI_BANDS
-            },
+            "dataset": f"{root}/MSI/{product}_{site.folder}_msi.zarr",
             "title": f"{site.name} - Sentinel-2 MSI",
             "acquired": acquired,
         },
@@ -372,7 +383,11 @@ class Simulation(_Group):
     ),
     outputs={
         "dataset": Field(
-            description="Simulation result as a Zarr store, openable with xarray."
+            description=(
+                "Simulation result as a Zarr store, openable with xarray. Sentinel-2 MSI "
+                "is an EOPF-like L1C product, with one group per resolution under "
+                "measurements/reflectance."
+            )
         ),
         "image": Field(
             description="Rendered image. Only the RGB camera produces one; null otherwise."
@@ -395,7 +410,7 @@ def free_tier(
             "Simulation", "How it is observed, as in the simulation configuration.", 20
         ),
     ] = Simulation(),
-) -> tuple[PathRef | dict, PathRef | None, dict]:
+) -> tuple[PathRef, PathRef | None, dict]:
     """Serve precalculated results for various ROIs, instruments and seasons."""
     scene = Scene.model_validate(scene)
     simulation = Simulation.model_validate(simulation)
@@ -403,13 +418,7 @@ def free_tier(
     instrument = simulation.sensor.instrument
     entry = lookup(site, season, instrument)
 
-    bands = entry.get("bands")
-    refs = (
-        {band: _checked_ref(entry, path) for band, path in bands.items()}
-        if bands
-        else _checked_ref(entry, entry["dataset"])
-    )
-
+    dataset = _checked_ref(entry, entry["dataset"])
     image_ref: PathRef | None = (
         resolve(entry["image"], "image/png") if entry.get("image") else None
     )
@@ -417,35 +426,25 @@ def free_tier(
         logger.warning("Image missing, continuing without it: %s", image_ref.href)
         image_ref = None
 
-    # Facts common to every band are read from one store; B4 by preference, only so that
-    # the same one is reported run to run.
-    reference = (
-        refs
-        if isinstance(refs, PathRef)
-        else refs.get("B4") or next(iter(refs.values()))
-    )
-
-    logger.info("Reading %s", reference.href)
-    ds = open_dataset(reference)
+    logger.info("Reading %s", dataset.href)
+    ds = open_dataset(dataset, engine="zarr")
     try:
-        metadata = {
-            "site": site,
-            "season": season,
-            "instrument": instrument,
-            "roi_wkt": ROI_WKT.get(site),
-            "title": entry["title"],
-            "acquired": entry["acquired"],
-            **_dataset_facts(ds),
-            "dataset_href": reference.href,
-            "image_href": image_ref.href if image_ref else None,
-        }
+        facts = _product_facts(ds) if instrument == "msi" else _dataset_facts(ds)
     finally:
         ds.close()
 
-    if bands:
-        metadata["bands"] = {band: _band_centre(ref) for band, ref in refs.items()}
-
-    return refs, image_ref, metadata
+    metadata = {
+        "site": site,
+        "season": season,
+        "instrument": instrument,
+        "roi_wkt": ROI_WKT.get(site),
+        "title": entry["title"],
+        "acquired": entry["acquired"],
+        **facts,
+        "dataset_href": dataset.href,
+        "image_href": image_ref.href if image_ref else None,
+    }
+    return dataset, image_ref, metadata
 
 
 def _checked_ref(entry: dict, relative: str) -> PathRef:
@@ -459,18 +458,19 @@ def _checked_ref(entry: dict, relative: str) -> PathRef:
     return ref
 
 
-def _read(ref, *names) -> tuple:
-    """Named variables from one store, as plain arrays, leaving nothing open."""
-    ds = open_dataset(_as_ref(ref))
-    try:
-        return tuple(np.asarray(ds[name], dtype=float) for name in names)
-    finally:
-        ds.close()
-
-
-def _band_centre(ref) -> float:
-    """A band's SRF-weighted centre wavelength in nm, from the store's ``w_srf``."""
-    return float(_read(ref, "w_srf")[0].ravel()[0])
+def _product_facts(ds) -> dict:
+    """Summarise an MSI product from its root ``other_metadata``, for the ``metadata``
+    output. SAA goes back from the Sentinel-2 convention (from north, clockwise) to the
+    Eradiate one of the other results (from east, counter-clockwise)."""
+    other = ds.attrs["other_metadata"]
+    saa = other.get("mean_sun_azimuth_angle_in_deg_for_all_bands_all_detectors")
+    return {
+        "sensor_id": other.get("sensor_id"),
+        "created_at": other.get("created_at"),
+        "sza": other.get("mean_sun_zenith_angle_in_deg_for_all_bands_all_detectors"),
+        "saa": (90.0 - saa) % 360.0 if saa is not None else None,
+        "bands": _band_centres(other),
+    }
 
 
 def _is_local(ref) -> bool:
@@ -500,279 +500,11 @@ def _first(ds, name: str) -> float | None:
     return float(values[0]) if values.size else None
 
 
-def _as_ref(value):
-    """Coerce to a ``PathRef``. A job's results arrive as OGC ``Link``s, object or dict,
-    which carry the path but are not path-like."""
-    if value is None or isinstance(value, PathRef):
-        return value
-    if isinstance(value, dict):
-        return PathRef.model_validate(value)
-    href = getattr(value, "href", None)
-    return PathRef(str(href)) if href is not None else value
-
-
-def _caption(metadata: dict) -> str:
-    """One line of acquisition facts, for the foot of a figure."""
-    sza, saa = metadata.get("sza"), metadata.get("saa")
-    bands = metadata.get("bands") or {}
-    bits = [
-        f"SZA {sza:.1f}°" if sza is not None else None,
-        f"SAA {saa:.1f}°" if saa is not None else None,
-        f"bands {', '.join(sorted(bands, key=bands.get))} "
-        f"({min(bands.values()):.0f}-{max(bands.values()):.0f} nm)"
-        if bands
-        else None,
-        f"run {metadata['created_at'][:19]}" if metadata.get("created_at") else None,
-    ]
-    return "   |   ".join(bit for bit in bits if bit)
-
-
-def _annotate(fig, metadata: dict, subtitle: str = ""):
-    """Put the run's title above a figure and its acquisition facts below."""
-    title = metadata.get("title", "Precalculated result")
-    if metadata.get("acquired"):
-        title += f" -- {metadata['acquired'].replace('T', ' ')} UTC"
-    fig.suptitle(f"{title}\n{subtitle}" if subtitle else title, fontsize=12)
-    caption = _caption(metadata)
-    if caption:
-        fig.supxlabel(caption, fontsize=8, color="#444444")
-
-
-_BAND_COLOURS = {"B2": "#1f77b4", "B3": "#2ca02c", "B4": "#d62728", "B8": "#7f2704"}
-
-
-def _unwrap(outputs, name: str) -> tuple:
-    """The named output and its metadata, given any of: the client's ``JobResults``,
-    its ``.root`` dict, a plain ``free_tier()`` result dict, or just the one output
-    named here.
-
-    Every plotter takes any of these, so callers never need to remember which form a
-    particular plotter wants.
-    """
-    root = getattr(outputs, "root", None)
-    if isinstance(root, dict):
-        outputs = root
-    if isinstance(outputs, dict) and "metadata" in outputs:
-        return outputs.get(name), outputs["metadata"]
-    return outputs, {}
-
-
-def _band_refs(dataset) -> dict:
-    """Coerce a ``{band: ref}`` mapping, rejecting anything that is not banded."""
-    if not isinstance(dataset, dict) or not dataset or "href" in dataset:
-        raise ValueError(
-            "plot_bands() and true_color() need a banded result: a {band: reference} "
-            "mapping, as an msi run returns. This one wires a single store."
-        )
-    return {band: _as_ref(ref) for band, ref in dataset.items()}
-
-
-def _band_maps(outputs) -> list[tuple[str, float, "np.ndarray"]]:
-    """``(band, centre_nm, brf_srf map)`` per band, in wavelength order."""
-    dataset, metadata = _unwrap(outputs, "dataset")
-    centres = metadata.get("bands") or {}
-    maps = []
-    for band, ref in _band_refs(dataset).items():
-        w_srf, brf = _read(ref, "w_srf", "brf_srf")
-        centre = centres.get(band) or float(w_srf.ravel()[0])
-        maps.append((band, centre, _north_up(brf.squeeze())))
-    return sorted(maps, key=lambda row: row[1])
-
-
-def plot_bands(outputs, figsize=None, columns: int = 4):
-    """Draw the ``brf_srf`` map of every band, one panel per band.
-
-    Each band has its own stretch and colorbar, since their ranges differ by orders of
-    magnitude (B10 cirrus sits near zero) and their grids by GSD (10, 20 or 60 m).
-
-    Args:
-        outputs: A free-tier result -- JobResults, its .root dict, or just the dataset mapping.
-        figsize: Figure size in inches. Defaults to 4 inches per panel.
-        columns: Panels per row.
-    """
-    import matplotlib.pyplot as plt
-
-    _, metadata = _unwrap(outputs, "dataset")
-    maps = _band_maps(outputs)
-
-    ncols = min(columns, len(maps))
-    nrows = -(-len(maps) // ncols)
-    fig, axes = plt.subplots(
-        nrows,
-        ncols,
-        figsize=figsize or (4 * ncols, 4 * nrows),
-        layout="constrained",
-        squeeze=False,
-    )
-
-    for axis, (band, centre, values) in zip(axes.ravel(), maps):
-        low, high = np.nanpercentile(values, [2, 98])
-        shown = axis.imshow(values, cmap="gray", vmin=low, vmax=high)
-        axis.set_title(
-            f"{band} ({centre:.0f} nm)   mean {np.nanmean(values):.3f}",
-            fontsize=10,
-            color=_BAND_COLOURS.get(band, "#333333"),
-        )
-        fig.colorbar(shown, ax=axis, shrink=0.8, label="BRF")
-    for axis in axes.ravel():
-        axis.axis("off")
-
-    _annotate(fig, metadata)
-
-
-def _north_up(array):
-    """Flip a ``y_index``-indexed map for display: row 0 is the southern edge of the
-    grid, while ``imshow`` draws row 0 at the top."""
-    return array[::-1]
-
-
-# Sentinel Hub's "L1C True Color Optimized" evalscript, transcribed from
-# https://custom-scripts.sentinel-hub.com/sentinel-2/l1c_optimized/
-_MAX_R = 3.0  # max reflectance
-_MID_R = 0.13
-_SAT = 1.3
-_GAMMA = 2.3
-_G_OFF = 0.01
-#: Minimum Rayleigh scattering removed before the tone curve, per band.
-_RAYLEIGH = {"B4": 0.013, "B3": 0.024, "B2": 0.041}
-
-
-def _adj(a, tx: float = _MID_R, ty: float = 1.0, max_c: float = _MAX_R):
-    """Contrast enhancement with highlight compression (the script's ``adj``)."""
-    ar = np.clip(a / max_c, 0.0, 1.0)
-    return (
-        ar
-        * (ar * (tx / max_c + ty - 1.0) - ty)
-        / (ar * (2.0 * tx / max_c - 1.0) - tx / max_c)
-    )
-
-
-def _composite(refs: dict):
-    """Stack B4/B3/B2 ``brf_srf`` into a ``(y, x, 3)`` sRGB array in [0, 1].
-
-    Applies Sentinel Hub's L1C-optimized rendering: Rayleigh removal, highlight-
-    compressing contrast enhancement, offset gamma, saturation boost, sRGB transfer.
-
-    Raises:
-        ValueError: if any of the three visible bands is missing.
-    """
-    missing = [band for band in ("B4", "B3", "B2") if band not in refs]
-    if missing:
-        raise ValueError(
-            f"A true-colour composite needs B4, B3 and B2; this result has "
-            f"{sorted(refs)} and is missing {missing}."
-        )
-
-    channels = [
-        _read(refs[band], "brf_srf")[0].squeeze() - _RAYLEIGH[band]
-        for band in ("B4", "B3", "B2")
-    ]
-
-    rgb = _adj(_north_up(np.stack(channels, axis=-1)))
-    # adjGamma: gamma with a small offset, renormalised to [0, 1].
-    off_pow = _G_OFF**_GAMMA
-    rgb = (np.power(rgb + _G_OFF, _GAMMA) - off_pow) / (
-        (1.0 + _G_OFF) ** _GAMMA - off_pow
-    )
-    # satEnh: pull each channel away from the pixel's own mean.
-    rgb = np.clip(
-        rgb.mean(axis=-1, keepdims=True) * (1.0 - _SAT) + rgb * _SAT, 0.0, 1.0
-    )
-    # sRGB: linear light to display. The clip inside the original transfer function is
-    # dropped -- the line above already left every value in [0, 1].
-    display = np.where(
-        rgb <= 0.0031308, 12.92 * rgb, 1.055 * np.power(rgb, 0.41666666666) - 0.055
-    )
-    return np.clip(display, 0.0, 1.0)
-
-
-def true_color(outputs, figsize=(8, 8)):
-    """Draw a banded result as a true-colour composite: B4/B3/B2 as red/green/blue.
-
-    Args:
-        outputs: A free-tier result -- JobResults, its .root dict, or just the dataset mapping.
-        figsize: Figure size in inches.
-    """
-    import matplotlib.pyplot as plt
-
-    dataset, metadata = _unwrap(outputs, "dataset")
-    rgb = _composite(_band_refs(dataset))
-
-    fig, ax = plt.subplots(figsize=figsize, layout="constrained")
-    ax.imshow(rgb)
-    ax.axis("off")
-    _annotate(fig, metadata, "true colour (B4/B3/B2)")
-
-
-def _valid_hcrf(hcrf):
-    """Blank samples above 1.0. In a saturated water-vapour band the surface irradiance
-    goes to zero and ``HCRF = pi * L / E_boa`` runs away, reaching 222 at Gobabeb; NaN
-    breaks the drawn line there rather than flattening the rest of the spectrum."""
-    return np.where(hcrf > 1.0, np.nan, hcrf)
-
-
-def plot_hypstar(outputs, figsize=(9, 4.5)):
-    """Draw a HYPSTAR result: hemispherical-conical reflectance against wavelength.
-
-    Args:
-        outputs: A free-tier result -- JobResults, its .root dict, or just the dataset reference.
-        figsize: Figure size in inches.
-    """
-    import matplotlib.pyplot as plt
-
-    dataset, metadata = _unwrap(outputs, "dataset")
-    if isinstance(dataset, dict) and "href" not in dataset:
-        raise ValueError(
-            f"plot_hypstar() needs a single-store result; this one is banded "
-            f"({sorted(dataset)}). Use plot_bands() or true_color() instead."
-        )
-    w, hcrf = _read(_as_ref(dataset), "w", "hcrf")
-
-    fig, ax = plt.subplots(figsize=figsize, layout="constrained")
-    ax.plot(w.ravel(), _valid_hcrf(hcrf.squeeze()), color="#1f77b4", lw=1.2)
-    ax.set_xlabel("Wavelength (nm)")
-    ax.set_ylabel("HCRF")
-    ax.set_xlim(w.min(), w.max())
-    ax.set_ylim((0.0, 0.8))
-    ax.grid(alpha=0.3, linestyle="--")
-    _annotate(fig, metadata, "HCRF spectrum")
-
-
-def show_rgb_image(outputs, figsize=(12, 6.75)):
-    """Draw the rendered image of an RGB camera result.
-
-    Args:
-        outputs: A free-tier result -- JobResults, its .root dict, or just the image reference.
-        figsize: Figure size in inches, 16:9 to match the camera film.
-    """
-    import matplotlib.pyplot as plt
-
-    image, metadata = _unwrap(outputs, "image")
-    ref = _as_ref(image)
-    if ref is None:
-        raise ValueError(
-            "show_rgb_image() needs a whole free-tier result or its image reference, "
-            "and only the RGB camera runs render an image."
-        )
-
-    with to_upath(ref).open("rb") as stream:
-        picture = plt.imread(stream, format="png")
-
-    fig, ax = plt.subplots(figsize=figsize, layout="constrained")
-    ax.imshow(picture)
-    ax.axis("off")
-    _annotate(fig, metadata, "rendered image")
-
-
 __all__ = [
     "ROI_WKT",
     "RESULTS",
     "SITES",
     "free_tier",
     "lookup",
-    "plot_bands",
-    "plot_hypstar",
     "resolve",
-    "show_rgb_image",
-    "true_color",
 ]
