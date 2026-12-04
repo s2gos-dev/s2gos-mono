@@ -23,13 +23,6 @@ def clean_3x3_dem():
     )
 
 
-@pytest.fixture
-def unit_square_mesh():
-    vertices = np.array([[0, 0, 0], [1, 0, 0], [1, 1, 0], [0, 1, 0]], dtype=float)
-    faces = np.array([[0, 1, 2], [0, 2, 3]])
-    return trimesh.Trimesh(vertices=vertices, faces=faces, process=False)
-
-
 def test_grid_faces_minimal_2x2():
     np.testing.assert_array_equal(grid_faces(2, 2), [[0, 1, 3], [0, 3, 2]])
 
@@ -69,39 +62,14 @@ class TestDemToMesh:
         assert isinstance(mesh, trimesh.Trimesh)
 
 
-class TestAddUvCoordinates:
-    def test_uv_in_unit_range(self, generator, unit_square_mesh):
-        result = generator.add_uv_coordinates(unit_square_mesh)
-        assert np.all(result.visual.uv >= 0.0)
-        assert np.all(result.visual.uv <= 1.0)
-
-    def test_corner_vertices_map_to_extremes(self, generator, unit_square_mesh):
-        result = generator.add_uv_coordinates(unit_square_mesh)
-        uv = result.visual.uv
-        np.testing.assert_allclose(uv[0], [0.0, 0.0])
-        np.testing.assert_allclose(uv[2], [1.0, 1.0])
-
-    def test_zero_extent_raises_value_error(self, generator):
-        vertices = np.array(
-            [[0, 0, 0], [0, 1, 0], [0, 1, 1], [0, 0, 1]], dtype=float
-        )  #  perfectly flat wall on the Y-Z plane
-        faces = np.array([[0, 1, 2], [0, 2, 3]])
-        mesh = trimesh.Trimesh(vertices=vertices, faces=faces, process=False)
-
-        expected_error_msg = "Cannot calculate UV coordinates"
-
-        with pytest.raises(ValueError, match=expected_error_msg):
-            generator.add_uv_coordinates(mesh)
-
-
 def test_buffer_strips_fill_the_ring_and_join_the_target(generator):
-    bx = np.arange(-585.0, 586.0, 30.0)
+    bx = np.arange(-600.0, 601.0, 30.0)
     buffer_dem = xr.DataArray(
         np.sin(bx[:, None] / 97.0) * 40.0 + np.cos(bx[None, :] / 61.0) * 25.0,
         dims=["y", "x"],
         coords={"x": bx, "y": bx[::-1]},
     )
-    tx = np.arange(-190.0, 191.0, 20.0)
+    tx = np.arange(-200.0, 201.0, 20.0)
     target_dem = xr.DataArray(
         np.random.default_rng(0).uniform(0.0, 100.0, (len(tx), len(tx))),
         dims=["y", "x"],
@@ -112,9 +80,7 @@ def test_buffer_strips_fill_the_ring_and_join_the_target(generator):
     assert len(np.unique(buffer.vertices, axis=0)) == len(buffer.vertices)
 
     flat = trimesh.Trimesh(buffer.vertices * [1, 1, 0], buffer.faces, process=False)
-    assert flat.area == pytest.approx(
-        (bx[-1] - bx[0] + 30.0) ** 2 - (tx[-1] - tx[0]) ** 2
-    )
+    assert flat.area == pytest.approx((bx[-1] - bx[0]) ** 2 - (tx[-1] - tx[0]) ** 2)
     assert np.all(buffer.face_normals[:, 2] > 0)
 
     joined = trimesh.util.concatenate([target, buffer])

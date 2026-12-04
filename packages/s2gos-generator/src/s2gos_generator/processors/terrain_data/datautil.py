@@ -7,24 +7,44 @@ from pyproj import Proj
 from ...core.exceptions import RegridError
 
 
+def cell_edges(size_m: float, resolution_m: float) -> np.ndarray:
+    """Edges of the square cells tiling a scene area centred on the origin.
+
+    The number of cells is ``size_m / resolution_m`` rounded, so the spacing is
+    ``size_m / n``: the resolution adjusted so that whole cells tile the area.
+
+    Args:
+        size_m: Side length of the area in metres.
+        resolution_m: Requested cell size in metres.
+
+    Returns:
+        ``n + 1`` ascending coordinates from ``-size_m / 2`` to ``size_m / 2``.
+    """
+    num_cells = max(int(round(size_m / resolution_m)), 1)
+    return np.linspace(-size_m / 2.0, size_m / 2.0, num_cells + 1)
+
+
 def regrid_to_projection(
     dataset: xr.Dataset,
-    target_resolution_m: float,
+    x: np.ndarray,
+    y: np.ndarray,
     center_lat: float,
     center_lon: float,
-    aoi_size_km: float,
     interpolation_method: str = "linear",
     fillna_value: Optional[float] = None,
     data_variable: Optional[str] = None,
 ) -> xr.Dataset:
-    """Regrid dataset to target resolution using oblique mercator projection.
+    """Interpolate a lat/lon dataset onto scene coordinates.
+
+    The scene coordinates are metres in an oblique mercator projection centred on
+    ``center_lat``/``center_lon``.
 
     Args:
         dataset: Input xarray Dataset with lat/lon coordinates
-        target_resolution_m: Target resolution in meters
+        x: Ascending scene x coordinates to sample at, in metres
+        y: Ascending scene y coordinates to sample at, in metres
         center_lat: Center latitude for projection
         center_lon: Center longitude for projection
-        aoi_size_km: Area of interest size in kilometers
         interpolation_method: Interpolation method ("linear", "nearest", etc.)
         fillna_value: Value to fill NaN values with (optional)
         data_variable: Specific data variable to process for fillna (optional)
@@ -36,14 +56,8 @@ def regrid_to_projection(
         RegridError: If regridding operation fails
     """
     try:
-        domain_width_m = aoi_size_km * 1000.0
-
-        half_width = domain_width_m / 2.0
-        num_points = int(round(domain_width_m / target_resolution_m))
-        start_coord = -half_width + (target_resolution_m / 2.0)
-        end_coord = half_width - (target_resolution_m / 2.0)
-        target_x = np.linspace(start_coord, end_coord, num_points)
-        target_y = target_x.copy()
+        target_x = np.asarray(x, dtype=float)
+        target_y = np.asarray(y, dtype=float)
 
         proj = Proj(
             f"+proj=omerc +lat_0={center_lat} +lonc={center_lon} +alpha=0 +gamma=0 +k=1 +x_0=0 +y_0=0 +ellps=WGS84 +units=m"
@@ -80,7 +94,7 @@ def regrid_to_projection(
 
     except Exception as e:
         raise RegridError(
-            f"Failed to regrid dataset to {target_resolution_m}m resolution",
+            "Failed to regrid dataset to the scene projection",
             "regridding",
             e,
         )

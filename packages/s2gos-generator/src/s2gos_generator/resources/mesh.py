@@ -72,7 +72,7 @@ def generate_target_mesh(ctx: SceneResourceContext) -> Optional[Path]:
             handle_nans=ctx.config.processing.handle_dem_nans,
         )
 
-    mesh = mesh_generator.add_uv_coordinates(mesh)
+    mesh = mesh_generator.add_uv_coordinates(mesh, ctx.aoi_size_km * 1000.0)
     mesh_generator.save_mesh(mesh, mesh_path)
     ctx.assets.mesh_file = mesh_path
 

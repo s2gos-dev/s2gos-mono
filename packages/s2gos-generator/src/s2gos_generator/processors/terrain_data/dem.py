@@ -1,5 +1,6 @@
 from typing import Optional, Union
 
+import numpy as np
 import xarray as xr
 from shapely.geometry import Polygon
 from upath import UPath
@@ -44,6 +45,11 @@ class DEMProcessor(BaseTileProcessor):
     def use_context_manager(self) -> bool:
         """DEM processor uses context manager for file opening."""
         return True
+
+    def sample_coords(self, edges: np.ndarray) -> np.ndarray:
+        """Cell corners: elevation is a point quantity, and sampling it from edge
+        to edge lets the terrain mesh reach the area's boundary."""
+        return edges
 
     def generate_dem(
         self,

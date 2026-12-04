@@ -37,31 +37,20 @@ class MeshGenerator:
 
         return mesh
 
-    def add_uv_coordinates(self, mesh: trimesh.Trimesh) -> trimesh.Trimesh:
-        """
-        Adds planar UV coordinates to a mesh based on its bounding box.
+    def add_uv_coordinates(
+        self, mesh: trimesh.Trimesh, aoi_size_m: float
+    ) -> trimesh.Trimesh:
+        """Add planar UV coordinates mapping the AOI square onto ``[0, 1]``.
 
         Args:
-            mesh: The input mesh.
+            mesh: The input mesh, in scene metres centred on the AOI.
+            aoi_size_m: Side length of the AOI in metres.
 
         Returns:
             The mesh with UV coordinates added.
         """
-
-        bounds = mesh.bounds
-        extent = mesh.extents.copy()
-
-        if extent[0] == 0 or extent[1] == 0:
-            raise ValueError(
-                "Cannot calculate UV coordinates: Mesh extent on X or Y axis is zero. Check your input DEM data."
-            )
-
-        uv_coords = (mesh.vertices[:, :2] - bounds[0, :2]) / extent[:2]
-
-        uv_coords = np.clip(uv_coords, 0.0, 1.0)
-
-        mesh.visual.uv = uv_coords
-
+        uv_coords = (mesh.vertices[:, :2] + aoi_size_m / 2.0) / aoi_size_m
+        mesh.visual.uv = np.clip(uv_coords, 0.0, 1.0)
         return mesh
 
     def save_mesh(

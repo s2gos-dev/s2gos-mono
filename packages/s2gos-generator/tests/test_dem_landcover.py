@@ -7,7 +7,12 @@ from s2gos_utils.setting.paths import to_pathref
 from upath import UPath
 
 from s2gos_generator.dataset import Zarr
-from s2gos_generator.processors.terrain_data import DEMProcessor, regrid_to_projection
+from s2gos_generator.processors.terrain_data import (
+    DEMProcessor,
+    LandCoverProcessor,
+    cell_edges,
+    regrid_to_projection,
+)
 from s2gos_generator.utils import create_aoi_polygon
 
 
@@ -151,6 +156,23 @@ def test_regridded_dem_edges_match_unclipped_source(tmp_path):
         center_lon=lon0,
         aoi_size_km=size_km,
     )
-    expected = regrid_to_projection(source, 30.0, lat0, lon0, size_km)
+    x = cell_edges(size_km * 1000.0, 30.0)
+    expected = regrid_to_projection(source, x, x, lat0, lon0)
 
+    np.testing.assert_array_equal(dem.x.values[[0, -1]], [-2500.0, 2500.0])
     np.testing.assert_allclose(dem["elevation"].values, expected["elevation"].values)
+
+
+def test_dem_spans_the_area_edge_to_edge_and_landcover_tiles_it():
+    """7 m does not divide 1 km, so both use 143 cells of 1000/143 m."""
+    size_m, n = 1000.0, 143
+    edges = cell_edges(size_m, 7.0)
+
+    dem_x = DEMProcessor(MagicMock()).sample_coords(edges)
+    landcover_x = LandCoverProcessor(MagicMock()).sample_coords(edges)
+
+    np.testing.assert_array_equal(dem_x[[0, -1]], [-500.0, 500.0])
+    np.testing.assert_allclose(np.diff(dem_x), size_m / n)
+    np.testing.assert_allclose(
+        landcover_x, -500.0 + (np.arange(n) + 0.5) * size_m / n, atol=1e-9
+    )

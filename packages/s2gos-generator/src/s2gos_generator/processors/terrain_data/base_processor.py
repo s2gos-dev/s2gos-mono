@@ -5,6 +5,7 @@ import os
 from abc import ABC, abstractmethod
 from typing import List, Optional, Union
 
+import numpy as np
 import psutil
 import rioxarray as rxr
 import xarray as xr
@@ -12,7 +13,7 @@ from s2gos_utils.io.paths import open_dataarray
 from shapely.geometry import Polygon
 from upath import UPath
 
-from .datautil import regrid_to_projection
+from .datautil import cell_edges, regrid_to_projection
 from ...dataset import Dataset
 
 # Configure PROJ environment to fix "Cannot find proj.db" warnings
@@ -79,6 +80,14 @@ class BaseTileProcessor(ABC):
     def use_context_manager(self) -> bool:
         """Whether to use context manager when opening data arrays."""
         pass
+
+    @abstractmethod
+    def sample_coords(self, edges: np.ndarray) -> np.ndarray:
+        """Scene coordinates along one axis where this data is sampled.
+
+        Args:
+            edges: Ascending edges of the cells tiling the area, from ``cell_edges``.
+        """
 
     def _calculate_optimal_chunk_size(self, num_tiles: int) -> int:
         """Calculate optimal chunk size based on available memory and tile count."""
@@ -246,13 +255,16 @@ class BaseTileProcessor(ABC):
         aoi_size_km: float,
         fillna_value: Optional[float] = None,
     ) -> xr.Dataset:
-        """Regrid dataset to target resolution using oblique mercator projection."""
+        """Regrid dataset onto the scene's cells using oblique mercator projection."""
+        coords = self.sample_coords(
+            cell_edges(aoi_size_km * 1000.0, target_resolution_m)
+        )
         return regrid_to_projection(
             dataset=dataset,
-            target_resolution_m=target_resolution_m,
+            x=coords,
+            y=coords,
             center_lat=center_lat,
             center_lon=center_lon,
-            aoi_size_km=aoi_size_km,
             interpolation_method=self.default_interpolation_method,
             fillna_value=fillna_value,
             data_variable=self.data_variable_name,

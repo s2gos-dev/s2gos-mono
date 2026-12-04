@@ -1,5 +1,6 @@
 from typing import Optional, Union
 
+import numpy as np
 import xarray as xr
 from shapely.geometry import Polygon
 from upath import UPath
@@ -40,6 +41,11 @@ class LandCoverProcessor(BaseTileProcessor):
     def use_context_manager(self) -> bool:
         """Landcover processor uses direct assignment for file opening."""
         return False
+
+    def sample_coords(self, edges: np.ndarray) -> np.ndarray:
+        """Cell centres: a class describes a whole cell, so each texture pixel holds
+        the class of the cell it covers."""
+        return (edges[:-1] + edges[1:]) / 2.0
 
     def generate_landcover(
         self,

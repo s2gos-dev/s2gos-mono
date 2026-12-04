@@ -328,7 +328,7 @@ class TerrainMaterialGenerator:
             x_grid_scene, y_grid_scene
         )
 
-        elevation_grid = dem_data.values
+        elevation_grid = dem_data.interp(y=y_coords, x=x_coords).values
 
         month_enum = Month(season_month.lower())
         day_of_year = get_day_of_year(month_enum)

@@ -96,13 +96,16 @@ def build_buffer_strips_mesh(
     while the east and west strips span only the height of the target.
 
     Args:
-        dem_data: Buffer DEM, covering the target and extending past it on all sides.
+        dem_data: Buffer DEM sampled at cell corners, so its first and last
+            coordinates are the buffer's edges. It covers the target and extends past
+            it on all sides.
         target_vertices: Vertices of the target mesh as saved. Boundary vertices are
             copied unchanged so the two meshes share their seam.
         handle_nans: Drop faces with a NaN elevation.
 
     Returns:
-        Upward-facing mesh with UVs spanning the buffer DEM's pixel edges.
+        Upward-facing mesh spanning the buffer DEM's extent, with UVs mapping that
+        extent onto ``[0, 1]``.
 
     Raises:
         ValueError: If the buffer DEM does not extend past the target on every side.
@@ -112,12 +115,7 @@ def build_buffer_strips_mesh(
     dx, dy = abs(x[1] - x[0]), abs(y[1] - y[0])
     step = min(dx, dy)
 
-    bounds = outer_x0, outer_x1, outer_y0, outer_y1 = (
-        x.min() - dx / 2,
-        x.max() + dx / 2,
-        y.min() - dy / 2,
-        y.max() + dy / 2,
-    )
+    bounds = outer_x0, outer_x1, outer_y0, outer_y1 = x.min(), x.max(), y.min(), y.max()
     inner_x0, inner_y0 = target_vertices[:, :2].min(axis=0)
     inner_x1, inner_y1 = target_vertices[:, :2].max(axis=0)
     if not (outer_x0 < inner_x0 < inner_x1 < outer_x1) or not (
