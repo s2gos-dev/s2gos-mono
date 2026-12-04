@@ -27,6 +27,13 @@ from .atmosphere import (
     create_molecular_atmosphere_config,
 )
 from .buildings import BuildingsConfig
+from .exclusion import (
+    BoxGeometry,
+    CircleGeometry,
+    ExclusionZone,
+    ObjectExclusionZone,
+    PolygonGeometry,
+)
 from .material_match import SpectralMatchingConfig
 from .mesh_refinement import MeshRefinementConfig
 from .scene import (
@@ -41,10 +48,6 @@ from .scene import (
     create_scene_config,
 )
 from .vegetation import (
-    BoxGeometry,
-    CircleGeometry,
-    PolygonGeometry,
-    VegetationExclusionZone,
     VegetationPlacementConfig,
     VegetationSpecies,
 )
@@ -73,11 +76,13 @@ __all__ = [
     "create_molecular_atmosphere_config",
     "create_custom_particle_layer",
     "create_heterogeneous_atmosphere_config",
-    # vegetation
+    # exclusion
     "CircleGeometry",
     "BoxGeometry",
     "PolygonGeometry",
-    "VegetationExclusionZone",
+    "ExclusionZone",
+    "ObjectExclusionZone",
+    # vegetation
     "VegetationSpecies",
     "VegetationPlacementConfig",
     # assets
