@@ -3,7 +3,47 @@ importing them does not load procodile, which turns logging up to INFO on import
 
 import numpy as np
 import xarray as xr
-from s2gos_utils.io import PathRef, expand_mapper, open_dataset, to_upath
+from s2gos_utils.io import PathRef
+from s2gos_utils.setting.credentials import get_credential
+from s2gos_utils.setting.credentials.exceptions import CredentialNotFoundError
+from upath import UPath
+
+#: How to read the precalculated results without credentials. The objects under
+#: s3://s2gos-output/free_tier_v2/ are public-read on OVH; OVH rejects unsigned
+#: path-style requests, hence virtual-host addressing.
+ANONYMOUS_S3 = {
+    "anon": True,
+    "endpoint_url": "https://s3.de.io.cloud.ovh.net",
+    "config_kwargs": {"s3": {"addressing_style": "virtual"}},
+}
+
+#: The stores are zarr v2 with consolidated metadata. Saying so keeps zarr 3 from
+#: probing for a v3 zarr.json first: reading anonymously, a missing key answers 403,
+#: not 404, and the probe fails (see example/reading_standard_tier_results.md).
+_ZARR_OPTIONS = {"engine": "zarr", "zarr_format": 2, "consolidated": True}
+
+
+def _has_credential(ref: PathRef) -> bool:
+    if not ref.cid:
+        return False
+    try:
+        return get_credential(ref.cid) is not None
+    except CredentialNotFoundError:
+        return False
+
+
+def _upath(ref: PathRef) -> UPath:
+    """The path to read ``ref`` from: with its credential where one is configured,
+    otherwise, for S3, anonymously from the public copy."""
+    if ref.href.startswith("s3://") and not _has_credential(ref):
+        return UPath(ref.href, **ANONYMOUS_S3)
+    return ref.upath
+
+
+def _mapper(ref: PathRef):
+    """A key-value mapper on ``ref``, for xarray's zarr engine."""
+    path = _upath(ref)
+    return path.fs.get_mapper(path.path)
 
 
 def _as_ref(value):
@@ -19,7 +59,7 @@ def _as_ref(value):
 
 def _read(ref, *names) -> tuple:
     """Named variables from one store, as plain arrays, leaving nothing open."""
-    ds = open_dataset(_as_ref(ref), engine="zarr")
+    ds = xr.open_dataset(_mapper(_as_ref(ref)), **_ZARR_OPTIONS)
     try:
         return tuple(np.asarray(ds[name], dtype=float) for name in names)
     finally:
@@ -84,7 +124,7 @@ def _unwrap(outputs, name: str) -> tuple:
 def _product(dataset) -> tuple[dict[str, "xr.DataArray"], dict[str, float]]:
     """The reflectance of every band of an MSI product, keyed ``B2`` … ``B8A``, each on
     its own grid and north-up, and the bands' centre wavelengths in nm."""
-    tree = xr.open_datatree(expand_mapper(_as_ref(dataset)), engine="zarr")
+    tree = xr.open_datatree(_mapper(_as_ref(dataset)), **_ZARR_OPTIONS)
     try:
         reflectance = tree["measurements/reflectance"]
     except KeyError:
@@ -276,7 +316,7 @@ def show_rgb_image(outputs, figsize=(12, 6.75)):
             "and only the RGB camera runs render an image."
         )
 
-    with to_upath(ref).open("rb") as stream:
+    with _upath(ref).open("rb") as stream:
         picture = plt.imread(stream, format="png")
 
     fig, ax = plt.subplots(figsize=figsize, layout="constrained")
