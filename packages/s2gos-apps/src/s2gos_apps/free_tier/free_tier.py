@@ -1,4 +1,4 @@
-"""The S2GOS free tier demo: browse precalculated results."""
+"""The S2GOS standard tier demo: browse precalculated results."""
 
 import logging
 import os
@@ -186,7 +186,7 @@ def lookup(site: str, season: str, instrument: str) -> dict:
     return entry
 
 
-_LOCKED_NOTE = "Not available in MIRROR's free tier."
+_LOCKED_NOTE = "Not available in MIRROR's standard tier."
 
 
 def _field(
@@ -205,7 +205,7 @@ def _field(
         title: Form label.
         description: Help text.
         order: Position among its siblings.
-        locked: Grey the field out, noting it is not in the free tier. Locking a group
+        locked: Grey the field out, noting it is not in the standard tier. Locking a group
             locks every field inside it.
         visible: Expression over the form values that shows the field while true.
         widget: GUI widget, such as ``"map"``.
@@ -372,14 +372,14 @@ class Simulation(_Group):
 
 @registry.process(
     id="observation-simulation-demo",
-    title="Reference-site observation simulations (free tier)",
+    title="Reference-site observation simulations (standard tier)",
     description=(
         "Returns pre-computed S2GOS radiative-transfer simulation results for one of "
         "five reference sites (Gobabeb, Frascati, Pisa, Jaén, Patagonia NP), a season "
         "(December or June) and an instrument (Sentinel-2 MSI, HYPSTAR-XR, or an "
         "oblique aerial RGB camera). No new simulation is run and the region of interest "
         "is fixed per site: this is a browse-only demonstration of what the full, paid S2GOS "
-        "service produces, offered as the free-tier entry point. "
+        "service produces, offered as the standard-tier entry point. "
     ),
     outputs={
         "dataset": Field(
@@ -451,9 +451,17 @@ def _checked_ref(entry: dict, relative: str) -> PathRef:
     """Resolve one table path, insisting a local store actually exists."""
     ref = resolve(relative)
     if _is_local(ref) and not exists(ref):
+        # The details go to the server log only: the message below reaches API clients
+        # (job status), so it names no storage path or configuration.
+        logger.error(
+            "%r points at %r, which does not exist. Check RESULTS_BASE (currently %r), "
+            "or set S2GOS_DEMO_RESULTS.",
+            entry["title"],
+            ref.href,
+            RESULTS_BASE,
+        )
         raise FileNotFoundError(
-            f"'{entry['title']}' points at {ref.href!r}, which does not exist. "
-            f"Check RESULTS_BASE (currently {RESULTS_BASE!r}), or set S2GOS_DEMO_RESULTS."
+            f"The precalculated result '{entry['title']}' is not available at the moment."
         )
     return ref
 
