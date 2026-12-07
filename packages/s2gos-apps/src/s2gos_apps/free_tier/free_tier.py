@@ -2,20 +2,22 @@
 
 import logging
 import os
-from typing import Annotated, Any, Literal
+from datetime import datetime, timezone
+from typing import Annotated, Any, Literal, NamedTuple
 
 import numpy as np
-from pydantic import Field
+from pydantic import BaseModel, ConfigDict, Field
 from s2gos_utils.coordinates import CoordinateSystem
 from s2gos_utils.io import PathRef, exists, open_dataset, to_upath
 from shapely import to_wkt
 
+from .plots import _band_centres
 from .registry import registry
 
 logger = logging.getLogger(__name__)
 
 #: The precalculated results on OVH Object Storage, read through credential ``s3ovh``.
-_DEFAULT_BASE = "s3://s2gos-output/free_tier"
+_DEFAULT_BASE = "s3://s2gos-output/free_tier_v2"
 _DEFAULT_CID = "s3ovh"
 
 # The default cid belongs to the default base only: overriding S2GOS_DEMO_RESULTS
@@ -28,96 +30,136 @@ RESULTS_CID: str | None = os.environ.get("S2GOS_DEMO_RESULTS_CID") or (
 _Site = Literal["PNP", "Gobabeb", "Frascati", "Pisa", "Jaén"]
 _Season = Literal["December", "June"]
 _Instrument = Literal["msi", "hypstar", "RGB camera"]
+_AerosolDataset = Literal[
+    "sixsv-continental",
+    "sixsv-maritime",
+    "sixsv-urban",
+    "sixsv-desert",
+    "sixsv-biomass_burning",
+    "sixsv-stratospheric",
+    "govaerts_2021-continental-extrapolated",
+    "govaerts_2021-desert-extrapolated",
+]
 
 
-def _msi(folder: str, prefix: str) -> dict:
-    """The four MSI band stores of one run."""
-    return {f"B{b}": f"{folder}/MSI/{prefix}_s2-{b}.zarr" for b in (2, 3, 4, 8)}
+class ReferenceSite(NamedTuple):
+    """One reference site: its results folder, display name, ROI and overpasses."""
+
+    folder: str
+    name: str
+    lat: float
+    lon: float
+    size_km: float
+    #: Name prefix of the simulated Sentinel-2 L1C product per season, which carries the
+    #: UTC sensing time of the tile the sun was computed for.
+    overpasses: dict[str, str]
 
 
-def _camera(folder: str) -> dict:
-    """The store and rendered image of one camera run."""
-    return {
-        "dataset": f"{folder}/camera/aerial_camera.zarr",
-        "image": f"{folder}/camera/aerial_camera_rgb.png",
-    }
-
-
-#: Every wired result, keyed by the exact (site, season, instrument) the form submits.
-#: Paths are relative to RESULTS_BASE, laid out as ``<site>/<season>/<instrument>/``.
-#: Acquisition times are the observation dates in ``examples/run.sh``.
-RESULTS: dict[tuple[str, str, str], dict] = {
-    ("Gobabeb", "December", "msi"): {
-        "bands": _msi("gobabeb/december", "gobabeb_sentinel2"),
-        "title": "Gobabeb - Sentinel-2 MSI",
-        "acquired": "2024-12-21T13:00",
-    },
-    ("Gobabeb", "December", "hypstar"): {
-        "dataset": "gobabeb/december/hypstar/hypstar_series_01_hcrf_series_01.zarr",
-        "title": "Gobabeb - HYPSTAR HCRF",
-        "acquired": "2024-12-21T13:00",
-    },
-    ("Gobabeb", "December", "RGB camera"): {
-        **_camera("gobabeb/december"),
-        "title": "Gobabeb - oblique aerial RGB camera",
-        "acquired": "2024-12-21T13:00",
-    },
-    ("Jaén", "December", "msi"): {
-        "bands": _msi("jaen/december", "jaen_sentinel2"),
-        "title": "Jaén - Sentinel-2 MSI",
-        "acquired": "2024-12-21T13:00",
-    },
-    ("Jaén", "December", "RGB camera"): {
-        **_camera("jaen/december"),
-        "title": "Jaén - oblique aerial RGB camera",
-        "acquired": "2024-12-21T13:00",
-    },
-    ("PNP", "December", "msi"): {
-        "bands": _msi("pnp/december", "pnp_sentinel2"),
-        "title": "Patagonia NP - Sentinel-2 MSI",
-        "acquired": "2024-12-21T15:00",
-    },
-    ("PNP", "December", "RGB camera"): {
-        **_camera("pnp/december"),
-        "title": "Patagonia NP - oblique aerial RGB camera",
-        "acquired": "2024-12-21T15:00",
-    },
-    ("PNP", "June", "msi"): {
-        "bands": _msi("pnp/june", "pnp_sentinel2"),
-        "title": "Patagonia NP - Sentinel-2 MSI",
-        "acquired": "2024-12-21T15:00",
-    },
-    ("PNP", "June", "RGB camera"): {
-        **_camera("pnp/june"),
-        "title": "Patagonia NP - oblique aerial RGB camera",
-        "acquired": "2024-06-21T15:00",
-    },
-    ("Pisa", "June", "RGB camera"): {
-        **_camera("pisa/june"),
-        "title": "Pisa - oblique aerial RGB camera",
-        "acquired": "2024-06-21T09:00",
-    },
+#: Every reference site. Product prefixes are the names of the precalculated Sentinel-2
+#: L1C products, which carry the UTC sensing time of each overpass.
+SITES: dict[str, ReferenceSite] = {
+    "Gobabeb": ReferenceSite(
+        folder="gobabeb",
+        name="Gobabeb",
+        lat=-23.6015417,
+        lon=15.1258696,
+        size_km=10.0,
+        overpasses={
+            "June": "S2B_MSIL1C_20250622T091711",
+            "December": "S2B_MSIL1C_20251219T091708",
+        },
+    ),
+    "Frascati": ReferenceSite(
+        folder="frascati",
+        name="Frascati",
+        lat=41.8210,
+        lon=12.5700,
+        size_km=20.0,
+        overpasses={
+            "June": "S2A_MSIL1C_20250620T100925",
+            "December": "S2A_MSIL1C_20251227T100932",
+        },
+    ),
+    "Pisa": ReferenceSite(
+        folder="pisa",
+        name="Pisa",
+        lat=43.7320,
+        lon=10.3500,
+        size_km=15.0,
+        overpasses={
+            "June": "S2A_MSIL1C_20250623T101857",
+            "December": "S2B_MSIL1C_20251213T101840",
+        },
+    ),
+    "Jaén": ReferenceSite(
+        folder="jaen",
+        name="Jaén",
+        lat=37.78802,
+        lon=-3.778123,
+        size_km=10.0,
+        overpasses={
+            "June": "S2B_MSIL1C_20250621T111051",
+            "December": "S2B_MSIL1C_20251218T111048",
+        },
+    ),
+    "PNP": ReferenceSite(
+        folder="pnp",
+        name="Patagonia NP",
+        lat=-46.9097,
+        lon=-72.4500,
+        size_km=10.0,
+        overpasses={
+            "June": "S2B_MSIL1C_20250628T144555",
+            "December": "S2A_MSIL1C_20241225T144554",
+        },
+    ),
 }
-
-
-# Each site's area of interest, as ``(centre latitude, centre longitude, size in km)``.
-SITE_AOI: dict[str, tuple[float, float, float]] = {
-    "PNP": (-46.9097, -72.4500, 10.0),
-    "Gobabeb": (-23.6015417, 15.1258696, 10.0),
-    "Frascati": (41.8210, 12.5700, 20.0),
-    "Pisa": (43.7320, 10.3500, 15.0),
-    "Jaén": (37.78802, -3.778123, 10.0),
-}
-
 
 # The polygon the GUI's map shows for each site: the *same* square the scene was generated
 # over, from the same function the generator derives it with.
-AOI_WKT: dict[str, str] = {
-    site: to_wkt(
-        CoordinateSystem(lat, lon).create_scene_polygon(size_km),
+ROI_WKT: dict[str, str] = {
+    key: to_wkt(
+        CoordinateSystem(site.lat, site.lon).create_scene_polygon(site.size_km),
         rounding_precision=6,
     )
-    for site, (lat, lon, size_km) in SITE_AOI.items()
+    for key, site in SITES.items()
+}
+
+
+def _results(site: ReferenceSite, season: str) -> dict[str, dict]:
+    """The results of one overpass, keyed by instrument."""
+    root, product = f"{site.folder}/{season.lower()}", site.overpasses[season]
+    acquired = datetime.strptime(product.split("_")[2], "%Y%m%dT%H%M%S").isoformat()
+    results = {
+        "msi": {
+            "dataset": f"{root}/MSI/{product}_{site.folder}_msi.zarr",
+            "title": f"{site.name} - Sentinel-2 MSI",
+            "acquired": acquired,
+        },
+        "RGB camera": {
+            "dataset": f"{root}/camera/aerial_camera.zarr",
+            "image": f"{root}/camera/aerial_camera_rgb.png",
+            "title": f"{site.name} - oblique aerial RGB camera",
+            "acquired": acquired,
+        },
+    }
+    if site.folder == "gobabeb":
+        results["hypstar"] = {
+            "dataset": f"{root}/hypstar/hypstar_series_01_hcrf_series_01.zarr",
+            "title": f"{site.name} - HYPSTAR HCRF",
+            "acquired": acquired,
+        }
+    return results
+
+
+#: Every wired result, keyed by the exact (site, season, instrument) the form submits.
+#: Paths are relative to RESULTS_BASE, laid out as ``examples/free_demo_precalculated.py``
+#: packages them: ``<site>/<season>/<MSI|camera|hypstar>/``.
+RESULTS: dict[tuple[str, str, str], dict] = {
+    (key, season, instrument): entry
+    for key, site in SITES.items()
+    for season in site.overpasses
+    for instrument, entry in _results(site, season).items()
 }
 
 
@@ -144,18 +186,187 @@ def lookup(site: str, season: str, instrument: str) -> dict:
     return entry
 
 
-def _aoi_field(site: str) -> Any:
-    """A read-only map showing one site's AOI, shown only while that site is picked."""
+_LOCKED_NOTE = "Not available in MIRROR's standard tier."
+
+
+def _field(
+    title: str,
+    description: str,
+    order: int,
+    *,
+    locked: bool = False,
+    visible: str | None = None,
+    widget: str | None = None,
+    layout: str | None = None,
+) -> Any:
+    """A form field with its GUI hints.
+
+    Args:
+        title: Form label.
+        description: Help text.
+        order: Position among its siblings.
+        locked: Grey the field out, noting it is not in the standard tier. Locking a group
+            locks every field inside it.
+        visible: Expression over the form values that shows the field while true.
+        widget: GUI widget, such as ``"map"``.
+        layout: How a group lays out its fields, such as ``"row"``.
+    """
+    hints = {
+        "x-ui-order": order,
+        "x-ui-disabled": locked,
+        "x-ui-visible": visible,
+        "x-ui-widget": widget,
+        "x-ui-layout": layout,
+    }
     return Field(
-        title="Area of interest",
-        description=f"The {site} AOI. Fixed in the free demo.",
-        json_schema_extra={
-            "format": "wkt",
-            "x-ui-widget": "map",
-            "x-ui-order": 15,  # between site (10) and season (20)
-            "x-ui-disabled": True,
-            "x-ui-visible": f"site === '{site}'",
-        },
+        title=title,
+        description=f"{description} {_LOCKED_NOTE}" if locked else description,
+        json_schema_extra={key: value for key, value in hints.items() if value},
+    )
+
+
+def _roi_field(site: str) -> Any:
+    """A read-only map of one site's ROI, shown only while that site is picked."""
+    return _field(
+        "Region of interest",
+        f"The {site} ROI.",
+        15,
+        locked=True,
+        visible=f"site === '{site}'",
+        widget="map",
+    )
+
+
+class _Group(BaseModel):
+    """A titled block of form fields.
+
+    procodile inlines a nested model's schema over the field holding it, so the class
+    docstring would replace that field's help text in the GUI. It is dropped here.
+    """
+
+    model_config = ConfigDict(
+        json_schema_extra=lambda schema: schema.pop("description", None)
+    )
+
+
+class Atmosphere(_Group):
+    """The scene's atmosphere, as in ``AtmosphereConfig``."""
+
+    molecular_profile: Annotated[
+        Literal["CAMS driven", "AFGL US standard"],
+        _field("Molecular profile", "Thermophysical profile of the gases.", 10),
+    ] = "CAMS driven"
+    aerosol_dataset: Annotated[
+        _AerosolDataset, _field("Aerosol dataset", "Aerosol optical properties.", 20)
+    ] = "sixsv-continental"
+    aerosol_optical_thickness: Annotated[
+        float, _field("Aerosol optical thickness", "Of the aerosol layer.", 30)
+    ] = 0.1
+
+
+class Scene(_Group):
+    """What is simulated, as in the generator's ``SceneGenConfig``.
+
+    Only ``site`` and ``season`` are read. The rest shows what the full service
+    configures.
+    """
+
+    site: Annotated[_Site, _field("Site", "Reference site to show.", 10)] = "Gobabeb"
+    roi_pnp: Annotated[str, _roi_field("PNP")] = ROI_WKT["PNP"]
+    roi_gobabeb: Annotated[str, _roi_field("Gobabeb")] = ROI_WKT["Gobabeb"]
+    roi_frascati: Annotated[str, _roi_field("Frascati")] = ROI_WKT["Frascati"]
+    roi_pisa: Annotated[str, _roi_field("Pisa")] = ROI_WKT["Pisa"]
+    roi_jaen: Annotated[str, _roi_field("Jaén")] = ROI_WKT["Jaén"]
+    season: Annotated[_Season, _field("Season", "Local season at the site.", 20)] = (
+        "December"
+    )
+    atmosphere: Annotated[
+        Atmosphere,
+        _field("Atmosphere", "Gases and aerosols above the scene.", 30, locked=True),
+    ] = Atmosphere()
+
+
+class Illumination(_Group):
+    """Sun position, as in the simulator's ``DirectionalIllumination``."""
+
+    time_december: Annotated[
+        datetime,
+        _field(
+            "Date and time (UTC)",
+            "Sets the sun position.",
+            10,
+            visible="$root.scene.season === 'December'",
+        ),
+    ] = datetime(2024, 12, 21, 13, tzinfo=timezone.utc)
+    time_june: Annotated[
+        datetime,
+        _field(
+            "Date and time (UTC)",
+            "Sets the sun position.",
+            11,
+            visible="$root.scene.season === 'June'",
+        ),
+    ] = datetime(2024, 6, 21, 13, tzinfo=timezone.utc)
+
+
+class Viewing(_Group):
+    """Sensor viewing direction, as in the simulator's ``AngularViewing``."""
+
+    zenith: Annotated[float, _field("Zenith (°)", "Viewing zenith angle.", 10)] = 0.0
+    azimuth: Annotated[float, _field("Azimuth (°)", "Viewing azimuth angle.", 20)] = 0.0
+
+
+class Sensor(_Group):
+    """The simulated instrument, as in the simulator's ``SatelliteSensor``."""
+
+    instrument: Annotated[
+        _Instrument, _field("Instrument", "Simulated instrument.", 10)
+    ] = "msi"
+    viewing: Annotated[
+        Viewing,
+        _field(
+            "Viewing",
+            "Viewing direction.",
+            20,
+            locked=True,
+            visible="instrument === 'msi'",
+            layout="row",
+        ),
+    ] = Viewing()
+    bands: Annotated[
+        list[str],
+        _field(
+            "Bands",
+            "Any of B1-B12 and B8A, at their native 10, 20 or 60 m resolution.",
+            30,
+            locked=True,
+            visible="instrument === 'msi'",
+        ),
+    ] = ["B2", "B3", "B4", "B8"]
+    samples_per_pixel: Annotated[
+        int,
+        _field(
+            "Samples per pixel",
+            "Monte Carlo samples, trading noise for time.",
+            40,
+            locked=True,
+        ),
+    ] = 4
+
+
+class Simulation(_Group):
+    """How it is observed, as in the simulator's ``SimulationConfig``.
+
+    Only ``sensor.instrument`` is read. The rest shows what the full service
+    configures.
+    """
+
+    illumination: Annotated[
+        Illumination,
+        _field("Illumination", "Date and time of the sun.", 10, locked=True),
+    ] = Illumination()
+    sensor: Annotated[Sensor, _field("Sensor", "The simulated instrument.", 20)] = (
+        Sensor()
     )
 
 
@@ -166,13 +377,17 @@ def _aoi_field(site: str) -> Any:
         "Returns pre-computed S2GOS radiative-transfer simulation results for one of "
         "five reference sites (Gobabeb, Frascati, Pisa, Jaén, Patagonia NP), a season "
         "(December or June) and an instrument (Sentinel-2 MSI, HYPSTAR-XR, or an "
-        "oblique aerial RGB camera). No new simulation is run and the area of interest "
+        "oblique aerial RGB camera). No new simulation is run and the region of interest "
         "is fixed per site: this is a browse-only demonstration of what the full, paid S2GOS "
         "service produces, offered as the standard-tier entry point. "
     ),
     outputs={
         "dataset": Field(
-            description="Simulation result as a Zarr store, openable with xarray."
+            description=(
+                "Simulation result as a Zarr store, openable with xarray. Sentinel-2 MSI "
+                "is an EOPF-like L1C product, with one group per resolution under "
+                "measurements/reflectance."
+            )
         ),
         "image": Field(
             description="Rendered image. Only the RGB camera produces one; null otherwise."
@@ -186,48 +401,24 @@ def _aoi_field(site: str) -> Any:
     },
 )
 def free_tier(
-    site: Annotated[
-        _Site,
-        Field(
-            title="Area of interest",
-            description="Site to show results for.",
-            json_schema_extra={"x-ui-order": 10},
+    scene: Annotated[
+        Scene, _field("Scene", "Where and when, as in the scene configuration.", 10)
+    ] = Scene(),
+    simulation: Annotated[
+        Simulation,
+        _field(
+            "Simulation", "How it is observed, as in the simulation configuration.", 20
         ),
-    ] = "Gobabeb",
-    # One map per site, exactly one of them visible. They exist to give the form spatial
-    # context; the body ignores what is submitted and answers from AOI_WKT instead.
-    aoi_pnp: Annotated[str, _aoi_field("PNP")] = AOI_WKT["PNP"],
-    aoi_gobabeb: Annotated[str, _aoi_field("Gobabeb")] = AOI_WKT["Gobabeb"],
-    aoi_frascati: Annotated[str, _aoi_field("Frascati")] = AOI_WKT["Frascati"],
-    aoi_pisa: Annotated[str, _aoi_field("Pisa")] = AOI_WKT["Pisa"],
-    aoi_jaen: Annotated[str, _aoi_field("Jaén")] = AOI_WKT["Jaén"],
-    season: Annotated[
-        _Season,
-        Field(
-            title="Season",
-            description="Local season at the site.",
-            json_schema_extra={"x-ui-order": 20},
-        ),
-    ] = "December",
-    instrument: Annotated[
-        _Instrument,
-        Field(
-            title="Instrument",
-            description="Simulated instrument.",
-            json_schema_extra={"x-ui-order": 30},
-        ),
-    ] = "msi",
-) -> tuple[PathRef | dict, PathRef | None, dict]:
-    """Serve precalculated results for various AOIs, instruments and seasons."""
+    ] = Simulation(),
+) -> tuple[PathRef, PathRef | None, dict]:
+    """Serve precalculated results for various ROIs, instruments and seasons."""
+    scene = Scene.model_validate(scene)
+    simulation = Simulation.model_validate(simulation)
+    site, season = scene.site, scene.season
+    instrument = simulation.sensor.instrument
     entry = lookup(site, season, instrument)
 
-    bands = entry.get("bands")
-    refs = (
-        {band: _checked_ref(entry, path) for band, path in bands.items()}
-        if bands
-        else _checked_ref(entry, entry["dataset"])
-    )
-
+    dataset = _checked_ref(entry, entry["dataset"])
     image_ref: PathRef | None = (
         resolve(entry["image"], "image/png") if entry.get("image") else None
     )
@@ -235,35 +426,25 @@ def free_tier(
         logger.warning("Image missing, continuing without it: %s", image_ref.href)
         image_ref = None
 
-    # Facts common to every band are read from one store; B4 by preference, only so that
-    # the same one is reported run to run.
-    reference = (
-        refs
-        if isinstance(refs, PathRef)
-        else refs.get("B4") or next(iter(refs.values()))
-    )
-
-    logger.info("Reading %s", reference.href)
-    ds = open_dataset(reference)
+    logger.info("Reading %s", dataset.href)
+    ds = open_dataset(dataset, engine="zarr")
     try:
-        metadata = {
-            "site": site,
-            "season": season,
-            "instrument": instrument,
-            "aoi_wkt": AOI_WKT.get(site),
-            "title": entry["title"],
-            "acquired": entry["acquired"],
-            **_dataset_facts(ds),
-            "dataset_href": reference.href,
-            "image_href": image_ref.href if image_ref else None,
-        }
+        facts = _product_facts(ds) if instrument == "msi" else _dataset_facts(ds)
     finally:
         ds.close()
 
-    if bands:
-        metadata["bands"] = {band: _band_centre(ref) for band, ref in refs.items()}
-
-    return refs, image_ref, metadata
+    metadata = {
+        "site": site,
+        "season": season,
+        "instrument": instrument,
+        "roi_wkt": ROI_WKT.get(site),
+        "title": entry["title"],
+        "acquired": entry["acquired"],
+        **facts,
+        "dataset_href": dataset.href,
+        "image_href": image_ref.href if image_ref else None,
+    }
+    return dataset, image_ref, metadata
 
 
 def _checked_ref(entry: dict, relative: str) -> PathRef:
@@ -285,18 +466,19 @@ def _checked_ref(entry: dict, relative: str) -> PathRef:
     return ref
 
 
-def _read(ref, *names) -> tuple:
-    """Named variables from one store, as plain arrays, leaving nothing open."""
-    ds = open_dataset(_as_ref(ref))
-    try:
-        return tuple(np.asarray(ds[name], dtype=float) for name in names)
-    finally:
-        ds.close()
-
-
-def _band_centre(ref) -> float:
-    """A band's SRF-weighted centre wavelength in nm, from the store's ``w_srf``."""
-    return float(_read(ref, "w_srf")[0].ravel()[0])
+def _product_facts(ds) -> dict:
+    """Summarise an MSI product from its root ``other_metadata``, for the ``metadata``
+    output. SAA goes back from the Sentinel-2 convention (from north, clockwise) to the
+    Eradiate one of the other results (from east, counter-clockwise)."""
+    other = ds.attrs["other_metadata"]
+    saa = other.get("mean_sun_azimuth_angle_in_deg_for_all_bands_all_detectors")
+    return {
+        "sensor_id": other.get("sensor_id"),
+        "created_at": other.get("created_at"),
+        "sza": other.get("mean_sun_zenith_angle_in_deg_for_all_bands_all_detectors"),
+        "saa": (90.0 - saa) % 360.0 if saa is not None else None,
+        "bands": _band_centres(other),
+    }
 
 
 def _is_local(ref) -> bool:
@@ -326,277 +508,11 @@ def _first(ds, name: str) -> float | None:
     return float(values[0]) if values.size else None
 
 
-def _as_ref(value):
-    """Coerce to a ``PathRef``. A job's results arrive as OGC ``Link``s, object or dict,
-    which carry the path but are not path-like."""
-    if value is None or isinstance(value, PathRef):
-        return value
-    if isinstance(value, dict):
-        return PathRef.model_validate(value)
-    href = getattr(value, "href", None)
-    return PathRef(str(href)) if href is not None else value
-
-
-def _caption(metadata: dict) -> str:
-    """One line of acquisition facts, for the foot of a figure."""
-    sza, saa = metadata.get("sza"), metadata.get("saa")
-    bands = metadata.get("bands") or {}
-    bits = [
-        f"SZA {sza:.1f}°" if sza is not None else None,
-        f"SAA {saa:.1f}°" if saa is not None else None,
-        f"bands {', '.join(sorted(bands))} "
-        f"({min(bands.values()):.0f}-{max(bands.values()):.0f} nm)"
-        if bands
-        else None,
-        f"run {metadata['created_at'][:19]}" if metadata.get("created_at") else None,
-    ]
-    return "   |   ".join(bit for bit in bits if bit)
-
-
-def _annotate(fig, metadata: dict, subtitle: str = ""):
-    """Put the run's title above a figure and its acquisition facts below."""
-    title = metadata.get("title", "Precalculated result")
-    if metadata.get("acquired"):
-        title += f" -- {metadata['acquired'].replace('T', ' ')} UTC"
-    fig.suptitle(f"{title}\n{subtitle}" if subtitle else title, fontsize=12)
-    caption = _caption(metadata)
-    if caption:
-        fig.supxlabel(caption, fontsize=8, color="#444444")
-
-
-_BAND_COLOURS = {"B2": "#1f77b4", "B3": "#2ca02c", "B4": "#d62728", "B8": "#7f2704"}
-
-
-def _unwrap(outputs, name: str) -> tuple:
-    """The named output and its metadata, given any of: the client's ``JobResults``,
-    its ``.root`` dict, a plain ``free_tier()`` result dict, or just the one output
-    named here.
-
-    Every plotter takes any of these, so callers never need to remember which form a
-    particular plotter wants.
-    """
-    root = getattr(outputs, "root", None)
-    if isinstance(root, dict):
-        outputs = root
-    if isinstance(outputs, dict) and "metadata" in outputs:
-        return outputs.get(name), outputs["metadata"]
-    return outputs, {}
-
-
-def _band_refs(dataset) -> dict:
-    """Coerce a ``{band: ref}`` mapping, rejecting anything that is not banded."""
-    if not isinstance(dataset, dict) or not dataset or "href" in dataset:
-        raise ValueError(
-            "plot_bands() and true_color() need a banded result: a {band: reference} "
-            "mapping, as an msi run returns. This one wires a single store."
-        )
-    return {band: _as_ref(ref) for band, ref in dataset.items()}
-
-
-def _band_maps(outputs) -> list[tuple[str, float, "np.ndarray"]]:
-    """``(band, centre_nm, brf_srf map)`` per band, in wavelength order."""
-    dataset, metadata = _unwrap(outputs, "dataset")
-    centres = metadata.get("bands") or {}
-    maps = []
-    for band, ref in _band_refs(dataset).items():
-        w_srf, brf = _read(ref, "w_srf", "brf_srf")
-        centre = centres.get(band) or float(w_srf.ravel()[0])
-        maps.append((band, centre, _north_up(brf.squeeze())))
-    return sorted(maps, key=lambda row: row[1])
-
-
-def plot_bands(outputs, figsize=None, columns: int = 2):
-    """Draw the ``brf_srf`` map of every band, one panel per band.
-
-    Args:
-        outputs: A standard-tier result -- JobResults, its .root dict, or just the dataset mapping.
-        figsize: Figure size in inches. Defaults to 5 inches per panel.
-        columns: Panels per row.
-    """
-    import matplotlib.pyplot as plt
-
-    _, metadata = _unwrap(outputs, "dataset")
-    maps = _band_maps(outputs)
-
-    ncols = min(columns, len(maps))
-    nrows = -(-len(maps) // ncols)
-    fig, axes = plt.subplots(
-        nrows,
-        ncols,
-        figsize=figsize or (5 * ncols, 5 * nrows),
-        layout="constrained",
-        squeeze=False,
-    )
-
-    low, high = np.nanpercentile(np.stack([values for _, _, values in maps]), [2, 98])
-
-    for axis, (band, centre, values) in zip(axes.ravel(), maps):
-        shown = axis.imshow(values, cmap="gray", vmin=low, vmax=high)
-        axis.set_title(
-            f"{band} ({centre:.0f} nm)   mean {np.nanmean(values):.3f}",
-            fontsize=11,
-            color=_BAND_COLOURS.get(band, "#333333"),
-        )
-    for axis in axes.ravel():
-        axis.axis("off")
-
-    fig.colorbar(shown, ax=axes, shrink=0.7, label="BRF (band-integrated)")
-    _annotate(fig, metadata)
-
-
-def _north_up(array):
-    """Flip a ``y_index``-indexed map for display: row 0 is the southern edge of the
-    grid, while ``imshow`` draws row 0 at the top."""
-    return array[::-1]
-
-
-# Sentinel Hub's "L1C True Color Optimized" evalscript, transcribed from
-# https://custom-scripts.sentinel-hub.com/sentinel-2/l1c_optimized/
-_MAX_R = 3.0  # max reflectance
-_MID_R = 0.13
-_SAT = 1.3
-_GAMMA = 2.3
-_G_OFF = 0.01
-#: Minimum Rayleigh scattering removed before the tone curve, per band.
-_RAYLEIGH = {"B4": 0.013, "B3": 0.024, "B2": 0.041}
-
-
-def _adj(a, tx: float = _MID_R, ty: float = 1.0, max_c: float = _MAX_R):
-    """Contrast enhancement with highlight compression (the script's ``adj``)."""
-    ar = np.clip(a / max_c, 0.0, 1.0)
-    return (
-        ar
-        * (ar * (tx / max_c + ty - 1.0) - ty)
-        / (ar * (2.0 * tx / max_c - 1.0) - tx / max_c)
-    )
-
-
-def _composite(refs: dict):
-    """Stack B4/B3/B2 ``brf_srf`` into a ``(y, x, 3)`` sRGB array in [0, 1].
-
-    Applies Sentinel Hub's L1C-optimized rendering: Rayleigh removal, highlight-
-    compressing contrast enhancement, offset gamma, saturation boost, sRGB transfer.
-
-    Raises:
-        ValueError: if any of the three visible bands is missing.
-    """
-    missing = [band for band in ("B4", "B3", "B2") if band not in refs]
-    if missing:
-        raise ValueError(
-            f"A true-colour composite needs B4, B3 and B2; this result has "
-            f"{sorted(refs)} and is missing {missing}."
-        )
-
-    channels = [
-        _read(refs[band], "brf_srf")[0].squeeze() - _RAYLEIGH[band]
-        for band in ("B4", "B3", "B2")
-    ]
-
-    rgb = _adj(_north_up(np.stack(channels, axis=-1)))
-    # adjGamma: gamma with a small offset, renormalised to [0, 1].
-    off_pow = _G_OFF**_GAMMA
-    rgb = (np.power(rgb + _G_OFF, _GAMMA) - off_pow) / (
-        (1.0 + _G_OFF) ** _GAMMA - off_pow
-    )
-    # satEnh: pull each channel away from the pixel's own mean.
-    rgb = np.clip(
-        rgb.mean(axis=-1, keepdims=True) * (1.0 - _SAT) + rgb * _SAT, 0.0, 1.0
-    )
-    # sRGB: linear light to display. The clip inside the original transfer function is
-    # dropped -- the line above already left every value in [0, 1].
-    display = np.where(
-        rgb <= 0.0031308, 12.92 * rgb, 1.055 * np.power(rgb, 0.41666666666) - 0.055
-    )
-    return np.clip(display, 0.0, 1.0)
-
-
-def true_color(outputs, figsize=(8, 8)):
-    """Draw a banded result as a true-colour composite: B4/B3/B2 as red/green/blue.
-
-    Args:
-        outputs: A standard-tier result -- JobResults, its .root dict, or just the dataset mapping.
-        figsize: Figure size in inches.
-    """
-    import matplotlib.pyplot as plt
-
-    dataset, metadata = _unwrap(outputs, "dataset")
-    rgb = _composite(_band_refs(dataset))
-
-    fig, ax = plt.subplots(figsize=figsize, layout="constrained")
-    ax.imshow(rgb)
-    ax.axis("off")
-    _annotate(fig, metadata, "true colour (B4/B3/B2)")
-
-
-def _valid_hcrf(hcrf):
-    """Blank samples above 1.0. In a saturated water-vapour band the surface irradiance
-    goes to zero and ``HCRF = pi * L / E_boa`` runs away, reaching 222 at Gobabeb; NaN
-    breaks the drawn line there rather than flattening the rest of the spectrum."""
-    return np.where(hcrf > 1.0, np.nan, hcrf)
-
-
-def plot_hypstar(outputs, figsize=(9, 4.5)):
-    """Draw a HYPSTAR result: hemispherical-conical reflectance against wavelength.
-
-    Args:
-        outputs: A standard-tier result -- JobResults, its .root dict, or just the dataset reference.
-        figsize: Figure size in inches.
-    """
-    import matplotlib.pyplot as plt
-
-    dataset, metadata = _unwrap(outputs, "dataset")
-    if isinstance(dataset, dict) and "href" not in dataset:
-        raise ValueError(
-            f"plot_hypstar() needs a single-store result; this one is banded "
-            f"({sorted(dataset)}). Use plot_bands() or true_color() instead."
-        )
-    w, hcrf = _read(_as_ref(dataset), "w", "hcrf")
-
-    fig, ax = plt.subplots(figsize=figsize, layout="constrained")
-    ax.plot(w.ravel(), _valid_hcrf(hcrf.squeeze()), color="#1f77b4", lw=1.2)
-    ax.set_xlabel("Wavelength (nm)")
-    ax.set_ylabel("HCRF")
-    ax.set_xlim(w.min(), w.max())
-    ax.set_ylim((0.0, 0.8))
-    ax.grid(alpha=0.3, linestyle="--")
-    _annotate(fig, metadata, "HCRF spectrum")
-
-
-def show_rgb_image(outputs, figsize=(12, 6.75)):
-    """Draw the rendered image of an RGB camera result.
-
-    Args:
-        outputs: A standard-tier result -- JobResults, its .root dict, or just the image reference.
-        figsize: Figure size in inches, 16:9 to match the camera film.
-    """
-    import matplotlib.pyplot as plt
-
-    image, metadata = _unwrap(outputs, "image")
-    ref = _as_ref(image)
-    if ref is None:
-        raise ValueError(
-            "show_rgb_image() needs a whole standard-tier result or its image reference, "
-            "and only the RGB camera runs render an image."
-        )
-
-    with to_upath(ref).open("rb") as stream:
-        picture = plt.imread(stream, format="png")
-
-    fig, ax = plt.subplots(figsize=figsize, layout="constrained")
-    ax.imshow(picture)
-    ax.axis("off")
-    _annotate(fig, metadata, "rendered image")
-
-
 __all__ = [
-    "AOI_WKT",
+    "ROI_WKT",
     "RESULTS",
-    "SITE_AOI",
+    "SITES",
     "free_tier",
     "lookup",
-    "plot_bands",
-    "plot_hypstar",
     "resolve",
-    "show_rgb_image",
-    "true_color",
 ]

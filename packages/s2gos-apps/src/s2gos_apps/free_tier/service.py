@@ -1,6 +1,6 @@
 from wraptile.services.local import LocalService
 
-from .registry import registry
+from .free_tier import registry
 
 service = LocalService(
     title="MIRROR Standard Tier Service",
