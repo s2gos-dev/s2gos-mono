@@ -101,3 +101,8 @@ tmp/
 
 # mkdocs build output
 site/
+
+# San Rossore scene bundle, its settings backup and the generated scene
+s2gos_data/
+s2gos_settings.yaml.backup
+/san_rossore_icos/
