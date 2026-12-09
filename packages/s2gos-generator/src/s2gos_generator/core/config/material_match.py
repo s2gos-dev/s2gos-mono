@@ -14,12 +14,18 @@ from pydantic import BaseModel, Field, field_validator
 from s2gos_utils.io.paths import PathRef
 from s2gos_utils.io.resolver import resolver
 
-# Sentinel-2 band centre wavelengths (nm). Only these 10 m bands are supported.
+# Sentinel-2 band centre wavelengths (nm). Only these 10 m and 20 m bands are supported.
 S2_BAND_WAVELENGTHS_NM: dict[str, float] = {
     "B02": 490.0,  # Blue
     "B03": 560.0,  # Green
     "B04": 665.0,  # Red
+    "B05": 705.0,  # Red edge 1
+    "B06": 740.0,  # Red edge 2
+    "B07": 783.0,  # Red edge 3
     "B08": 842.0,  # NIR
+    "B8A": 865.0,  # Narrow NIR
+    "B11": 1610.0,  # SWIR 1
+    "B12": 2190.0,  # SWIR 2
 }
 
 
@@ -104,8 +110,8 @@ class SpectralMatchingConfig(BaseModel):
         ),
     )
     bands: List[str] = Field(
-        default_factory=lambda: ["B02", "B03", "B04", "B08"],
-        description="Sentinel-2 10 m bands used for matching.",
+        default_factory=lambda: list(S2_BAND_WAVELENGTHS_NM),
+        description="Sentinel-2 10 m and 20 m bands used for matching.",
     )
     stac_url: str = Field(
         "https://stac.dataspace.copernicus.eu/v1",

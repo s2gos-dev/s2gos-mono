@@ -559,10 +559,16 @@ class TestBandRadiometry:
     def test_reads_from_collection_item_assets(self):
         # Canonical CDSE form: raster:scale/raster:offset on the collection item_assets.
         collection = _stub_collection(
-            {"B04_10m": {"raster:scale": 1e-4, "raster:offset": -0.1}}
+            {
+                "B04_10m": {"raster:scale": 1e-4, "raster:offset": -0.1},
+                # Decoy, B04 must read its 10 m asset.
+                "B04_20m": {"raster:scale": 1.0, "raster:offset": 0.0},
+                "B11_20m": {"raster:scale": 2e-4, "raster:offset": -0.2},
+            }
         )
-        assert _band_radiometry(collection, ["B04"], "stac://x") == {
-            "B04": (1e-4, -0.1)
+        assert _band_radiometry(collection, ["B04", "B11"], "stac://x") == {
+            "B04": (1e-4, -0.1),
+            "B11": (2e-4, -0.2),
         }
 
     @pytest.mark.parametrize(
@@ -694,7 +700,7 @@ class TestConfig:
         "overrides,match",
         [
             (dict(acquisition_date="15-07-2021"), "YYYY-MM-DD"),
-            (dict(bands=["B02", "B12"]), "Unsupported Sentinel-2 band"),
+            (dict(bands=["B02", "B01"]), "Unsupported Sentinel-2 band"),
             (dict(bands=["B02", "B02"]), "Duplicate bands"),
             (dict(scl_exclude=[12]), "scl_exclude"),
             (dict(scl_exclude=[-1]), "scl_exclude"),

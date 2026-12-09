@@ -17,8 +17,7 @@ import numpy as np
 import xarray as xr
 from urllib3 import Retry
 
-# Asset suffix for the 10 m bands in the Copernicus sentinel-2-l2a collection.
-_ASSET_SUFFIX = "_10m"
+_10M_BANDS = frozenset({"B02", "B03", "B04", "B08"})
 # Scene-classification asset in the Copernicus sentinel-2-l2a collection (20 m).
 _SCL_ASSET = "SCL_20m"
 
@@ -30,7 +29,7 @@ _RADIOMETRY_KEYS = frozenset({"raster:scale", "raster:offset"})
 
 # Skip fetching a date's reflectance when its valid pixels would fill less than
 # this fraction of the composite's remaining gap (a cheap 20 m SCL read decides
-# before any 10 m band read). Never applied to the first date.
+# before any reflectance band read). Never applied to the first date.
 _SKIP_MIN_GAP_FILL = 0.25
 
 _STAC_PAGE_LIMIT = 100
@@ -88,6 +87,11 @@ def _configure_s3_credential(
     return aws, gdal_opts
 
 
+def _asset_key(band: str) -> str:
+    """Asset key of ``band`` at its native resolution in the sentinel-2-l2a collection."""
+    return f"{band}_{'10' if band in _10M_BANDS else '20'}m"
+
+
 def _band_radiometry(
     collection, bands: Sequence[str], stac_url: str
 ) -> Dict[str, Tuple[float, float]]:
@@ -105,7 +109,7 @@ def _band_radiometry(
     item_assets = getattr(collection, "item_assets", None) or {}
     radiometry: Dict[str, Tuple[float, float]] = {}
     for band in bands:
-        asset_key = f"{band}{_ASSET_SUFFIX}"
+        asset_key = _asset_key(band)
         definition = item_assets.get(asset_key)
         props = definition.to_dict() if definition is not None else {}
         if not _RADIOMETRY_KEYS <= props.keys():
@@ -128,7 +132,7 @@ def _to_band_array(
     Applies each band's ``scale``/``offset`` and NaNs pixels at or below zero
     reflectance.
     """
-    da = ds[[f"{b}{_ASSET_SUFFIX}" for b in bands]].to_array(dim="band")
+    da = ds[[_asset_key(b) for b in bands]].to_array(dim="band")
     da = da.assign_coords(band=list(bands)).astype("float32")
     scale = xr.DataArray(
         [radiometry[b][0] for b in bands], coords={"band": list(bands)}, dims="band"
@@ -288,8 +292,8 @@ def _accumulate_until_covered(
     whatever no date covers stays NaN — downstream matching reads that as "keep
     the base landcover material".
 
-    With ``valid_mask_fn`` each date's cheap 20 m SCL mask is read before its four
-    10 m bands, so rejections cost less.
+    With ``valid_mask_fn`` each date's cheap 20 m SCL mask is read before its
+    reflectance bands, so rejections cost less.
 
     Args:
         order: Candidate dates, already sorted closest-first to the anchor.
@@ -492,11 +496,15 @@ def fetch_s2_reflectance(
     # resampled nearest, never interpolated.
     ds = odc.stac.load(
         items,
-        bands=[f"{b}{_ASSET_SUFFIX}" for b in bands]
+        bands=[_asset_key(b) for b in bands]
         + ([_SCL_ASSET] if scl_exclude is not None else []),
         geobox=_scene_geobox(grid_y, grid_x, scene_crs_wkt),
         groupby="solar_day",
-        resampling={"*": "bilinear", _SCL_ASSET: "nearest"},
+        resampling={
+            "*": "bilinear",
+            _SCL_ASSET: "nearest",
+            **{_asset_key(b): "nearest" for b in bands if b not in _10M_BANDS},
+        },
         dtype="uint16",
         nodata=_DN_NODATA,
         chunks={},

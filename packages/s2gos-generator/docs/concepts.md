@@ -124,7 +124,8 @@ approach of deriving scene materials from satellite imagery described by
 For each configured class the pipeline:
 
 1. Fetches a cloud-filtered Sentinel-2 L2A composite over the AOI around an
-   acquisition date, on the requested 10 m bands (default `B02, B03, B04, B08`).
+   acquisition date, on the requested 10 m and 20 m bands (default all ten:
+   `B02, B03, B04, B05, B06, B07, B08, B8A, B11, B12`).
    Sentinel-2 data is read from the
    [Copernicus Data Space Ecosystem](https://dataspace.copernicus.eu/).
 2. Clusters the per-pixel reflectance of that class into `clusters_per_class`
