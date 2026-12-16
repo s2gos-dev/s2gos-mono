@@ -18,9 +18,9 @@ Additional optional resources — [buildings](#buildings), [ways](#ways), [spect
 !!! note 
     The pipeline is under active development. The set of available resources and their configuration options continues to grow.
 
-The pipeline caches completed resources to disk. On subsequent runs, any resource whose configuration is unchanged and whose output files are still present is skipped automatically. Pass `use_cache=False` to [`run()`][s2gos_generator.core.pipeline.SceneGenerationPipeline.run] to force a full rebuild.
+The pipeline caches completed resources to disk. A resource is skipped on later runs when its settings and inputs are unchanged and every file it produced is still present. A change reruns that resource and everything that depends on it, nothing else. If a resource fails, the run stops, and the resources that finished stay cached. Pass `use_cache=False` to [`run()`][s2gos_generator.core.pipeline.SceneGenerationPipeline.run] to force a full rebuild.
 
-Internally the code follows a two-layer split. **Resources** (`resources/`) are the thin DAG nodes: each reads its configuration, calls into the processor layer, persists artifacts, and records them on the shared context. **Processors** (`processors/`) are the pure algorithms and format (de)serialization behind those nodes — fetching and parsing ways, painting textures, matching spectra — free of pipeline state so they can be tested and reused in isolation. The [Processors API reference](api/processors_spectral.md) documents the public functions.
+Internally the code follows a two-layer split. **Resources** (`resources/`) are the DAG nodes. Each one is a self-contained step: it receives its own settings and the outputs of the resources it depends on, and returns what it produced. Resources share no state, so one can be replaced or added without changing the rest of the generator. **Processors** (`processors/`) are the pure algorithms and format (de)serialization behind those nodes — fetching and parsing ways, painting textures, matching spectra — free of pipeline state so they can be tested and reused in isolation. The [Processors API reference](api/processors_spectral.md) documents the public functions.
 
 The figure below shows a typical pipeline DAG for a scene with some optional resources enabled:
 

@@ -2,7 +2,7 @@ import logging
 
 from s2gos_utils.scene import SceneDescription
 
-from .core import SceneGenConfig, SceneGenerationPipeline, SceneResourceContext
+from .core import SceneFrame, SceneGenConfig, SceneGenerationPipeline
 from .core.config import BackgroundConfig, BufferConfig, SnowConfig, create_scene_config
 from .core.exceptions import (
     ConfigurationError,
@@ -22,13 +22,12 @@ logging.basicConfig(
 
 
 def __getattr__(name):
-    if name in ["SceneGenConfig", "SceneGenerationPipeline", "SceneAssets"]:
-        from .core import SceneAssets, SceneGenConfig, SceneGenerationPipeline
+    if name in ["SceneGenConfig", "SceneGenerationPipeline"]:
+        from .core import SceneGenConfig, SceneGenerationPipeline
 
         return {
             "SceneGenConfig": SceneGenConfig,
             "SceneGenerationPipeline": SceneGenerationPipeline,
-            "SceneAssets": SceneAssets,
         }[name]
     raise AttributeError(f"module '{__name__}' has no attribute '{name}'")
 
@@ -36,8 +35,7 @@ def __getattr__(name):
 __all__ = [
     "SceneGenConfig",
     "SceneGenerationPipeline",
-    "SceneResourceContext",
-    "SceneAssets",
+    "SceneFrame",
     "SceneDescription",
     "create_scene_config",
     "create_s2gos_scene",

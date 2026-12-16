@@ -1,55 +1,54 @@
 """User asset processing resources."""
 
 import logging
-from pathlib import Path
-from typing import Optional
 
 import yaml
 from s2gos_utils.io.paths import open_file
+from upath import UPath
 
-from ..core.context import SceneResourceContext
+from ..core.frame import SceneFrame
 
 
-def process_user_assets(ctx: SceneResourceContext) -> Optional[Path]:
-    """Process user assets (3D objects) for placement in the scene.
+def process_user_assets(frame: SceneFrame, *, assets: list, dem: UPath) -> dict:
+    """Place user assets (3D objects) on the terrain.
 
     Args:
-        ctx: Scene resource context
+        frame: Scene frame.
+        assets: ``UserAssets`` from the config and from XML scenes.
+        dem: Target DEM zarr, for asset elevations.
 
     Returns:
-        Path to the objects directory containing processed assets
+        ``{"objects": sidecar, "meshes": [PLY, ...]}``.
     """
 
     from s2gos_utils.io.paths import copy, mkdir
 
     processed_objects = []
     inline_materials = {}
+    meshes = []
 
-    objects_dir = ctx.output_dir / "objects"
+    objects_dir = frame.output_dir / "objects"
     mkdir(objects_dir)
 
-    target_dem_path = ctx.dependency_outputs["target_dem"]
-    if target_dem_path is None:
-        raise RuntimeError("Target DEM data not available for elevation querying")
+    coords = frame.coordinate_system
 
-    coords = ctx.coordinate_system
-
-    for i, asset in enumerate(ctx.user_assets):
+    for asset in assets:
         try:
             if asset.coord_type == "geographic":
                 lon, lat = asset.coordinate
                 scene_x, scene_y = coords.latlon_to_scene(lat, lon)
-                elevation = coords.query_height_from_dem(lat, lon, target_dem_path)
+                elevation = coords.query_height_from_dem(lat, lon, dem)
             else:
                 scene_x, scene_y = asset.coordinate
                 lat, lon = coords.scene_to_latlon(scene_x, scene_y)
-                elevation = coords.query_height_from_dem(lat, lon, target_dem_path)
+                elevation = coords.query_height_from_dem(lat, lon, dem)
 
             final_z = elevation + asset.elevation_offset
 
             ply_filename = f"{asset.object_id}.ply"
             output_ply_path = objects_dir / ply_filename
             copy(asset.ply_path, output_ply_path)
+            meshes.append(output_ply_path)
 
             object_data = {
                 "id": asset.object_id,
@@ -85,19 +84,17 @@ def process_user_assets(ctx: SceneResourceContext) -> Optional[Path]:
     if inline_materials:
         logging.info(f"Extracted {len(inline_materials)} inline material definitions")
 
-    if processed_objects or inline_materials:
-        sidecar_data = {}
-        if processed_objects:
-            sidecar_data["objects"] = processed_objects
-        if inline_materials:
-            sidecar_data["materials"] = inline_materials
+    sidecar_data = {}
+    if processed_objects:
+        sidecar_data["objects"] = processed_objects
+    if inline_materials:
+        sidecar_data["materials"] = inline_materials
 
-        sidecar_path = ctx.data_dir / "user_assets.yml"
-        ctx.data_dir.mkdir(parents=True, exist_ok=True)
+    sidecar_path = frame.data_dir / "user_assets.yml"
+    frame.data_dir.mkdir(parents=True, exist_ok=True)
 
-        with open_file(sidecar_path, "w") as f:
-            yaml.dump(sidecar_data, f, default_flow_style=False, indent=2)
-        ctx.assets.user_assets_file = sidecar_path
-        logging.info(f"Saved user assets sidecar: {sidecar_path}")
+    with open_file(sidecar_path, "w") as f:
+        yaml.dump(sidecar_data, f, default_flow_style=False, indent=2)
+    logging.info(f"Saved user assets sidecar: {sidecar_path}")
 
-    return ctx.assets.user_assets_file
+    return {"objects": sidecar_path, "meshes": meshes}

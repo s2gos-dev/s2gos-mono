@@ -9,13 +9,14 @@ from __future__ import annotations
 import json
 import logging
 from pathlib import Path
-from typing import Optional
 
+import geopandas as gpd
 import yaml
 from s2gos_utils.io.paths import open_file
 from s2gos_utils.io.resolver import resolver
+from upath import UPath
 
-from ..core.context import SceneResourceContext
+from ..core.frame import SceneFrame
 from ..processors.buildings import (
     build_meshes,
     footprints_to_sidecar,
@@ -24,73 +25,90 @@ from ..processors.buildings import (
     select_tile_files,
 )
 from ..processors.buildings.meshing import _safe_name
-from ..processors.exclusion import exclusion_mask
+from ..processors.exclusion import exclusion_mask, resolve_exclusion_zones
 
 
-def process_target_buildings(ctx: SceneResourceContext) -> Optional[Path]:
+def process_buildings(
+    frame: SceneFrame,
+    *,
+    buildings_cfg,
+    building_tiles,
+    size_km: float,
+    exclusion_zones: list,
+    dem: UPath,
+) -> dict:
     """Clip GPKG footprints to the AOI, extrude each, and emit a YAML sidecar
     placed on top of the DEM. Footprints are grouped into one mesh per material
     (plus one roof mesh). When the building material is given as a {name: weight}
     mapping, each building is assigned one material by weighted random draw before
-    grouping."""
-    cfg = ctx.config.buildings
-    if cfg is None or not cfg.enabled:
-        return None
+    grouping.
 
-    ds_tiles = getattr(ctx.config.data_sources, "building_tiles", None)
-    if ds_tiles is None:
-        logging.info("No building tile source configured — skipping buildings")
-        return None
-    tile_dir = Path(str(resolver.resolve(ds_tiles, strict=True)))
+    Args:
+        frame: Scene frame.
+        buildings_cfg: ``BuildingsConfig``.
+        building_tiles: Building tile source, resolved by the file resolver.
+        size_km: Target area side length.
+        exclusion_zones: ``ExclusionZone``s that keep buildings out.
+        dem: Target DEM zarr, for building base elevations.
 
-    target_dem_path = ctx.dependency_outputs.get("target_dem")
-    if target_dem_path is None:
-        raise RuntimeError("Target DEM not available for building elevation queries")
+    Returns:
+        ``{"objects": sidecar, "footprints": footprint sidecar, "meshes": [PLY, ...]}``,
+        all empty when no building is placed.
 
-    bbox = ctx.target_aoi_polygon.bounds
+    Raises:
+        ValueError: If no building tile source is configured.
+    """
+    cfg = buildings_cfg
+    if building_tiles is None:
+        raise ValueError("Buildings are enabled but no building tile source is set")
+    tile_dir = Path(str(resolver.resolve(building_tiles, strict=True)))
+
+    bbox = frame.aoi_polygon(size_km).bounds
 
     file_paths = select_tile_files(tile_dir, bbox, cfg.index_csv)
     if not file_paths:
-        logging.info("No building tiles overlap AOI — skipping")
-        return None
+        logging.info("No building tiles overlap AOI")
+        return _save_sidecars(frame, gpd.GeoDataFrame(geometry=[]), [], [])
 
     gdf = load_building_footprints(file_paths, cfg.layer_name, bbox)
     if gdf.empty:
-        logging.info("No buildings found in AOI — skipping")
-        return None
+        logging.info("No buildings found in AOI")
+        return _save_sidecars(frame, gdf, [], [])
 
-    gdf = ctx.coordinate_system.geodataframe_to_scene_local(gdf)
+    gdf = frame.coordinate_system.geodataframe_to_scene_local(gdf)
     gdf = gdf[
         exclusion_mask(
             gdf.geometry.values,
-            ctx.exclusion_zones_for("buildings"),
+            resolve_exclusion_zones(exclusion_zones, frame.coordinate_system),
             label="Building",
         )
     ]
     if gdf.empty:
-        logging.info("All buildings fall inside exclusion zones, skipping")
-        return None
-    elev_fn = make_dem_elevation_sampler(target_dem_path)
+        logging.info("All buildings fall inside exclusion zones")
+        return _save_sidecars(frame, gdf, [], [])
+    elev_fn = make_dem_elevation_sampler(dem)
 
     result = build_meshes(gdf, elev_fn, cfg)
     stats = result.stats
     if stats.total == 0:
-        logging.info("No buildings extruded successfully — skipping")
-        return None
+        logging.info("No buildings extruded successfully")
+        return _save_sidecars(frame, gdf.iloc[:0], [], [])
 
     objects: list[dict] = []
+    meshes: list[UPath] = []
     for material_name, mesh in result.material_meshes.items():
         if result.single_material:
-            ply_path = ctx.meshes_dir / "buildings.ply"
+            ply_path = frame.meshes_dir / "buildings.ply"
             obj_id = cfg.object_id_prefix
         else:
-            ply_path = ctx.meshes_dir / f"buildings_{_safe_name(material_name)}.ply"
+            ply_path = frame.meshes_dir / f"buildings_{_safe_name(material_name)}.ply"
             obj_id = f"{cfg.object_id_prefix}_{_safe_name(material_name)}"
         mesh.export(str(ply_path))
+        meshes.append(ply_path)
         objects.append(
             {
                 "id": obj_id,
-                "mesh": str(ply_path.relative_to(ctx.output_dir)),
+                "mesh": str(ply_path.relative_to(frame.output_dir)),
                 "position": [0.0, 0.0, 0.0],
                 "scale": 1.0,
                 "rotation": [0.0, 0.0, 0.0],
@@ -101,12 +119,13 @@ def process_target_buildings(ctx: SceneResourceContext) -> Optional[Path]:
 
     if result.roof_mesh is not None:
         roof_safe = _safe_name(cfg.roof_material)
-        roof_ply_path = ctx.meshes_dir / f"roofs_{roof_safe}.ply"
+        roof_ply_path = frame.meshes_dir / f"roofs_{roof_safe}.ply"
         result.roof_mesh.export(str(roof_ply_path))
+        meshes.append(roof_ply_path)
         objects.append(
             {
                 "id": f"{cfg.object_id_prefix}_roof_{roof_safe}",
-                "mesh": str(roof_ply_path.relative_to(ctx.output_dir)),
+                "mesh": str(roof_ply_path.relative_to(frame.output_dir)),
                 "position": [0.0, 0.0, 0.0],
                 "scale": 1.0,
                 "rotation": [0.0, 0.0, 0.0],
@@ -125,17 +144,21 @@ def process_target_buildings(ctx: SceneResourceContext) -> Optional[Path]:
         stats.skipped,
     )
 
-    ctx.data_dir.mkdir(parents=True, exist_ok=True)
+    return _save_sidecars(frame, gdf, objects, meshes)
 
-    # Persist the scene-local footprints so vegetation placement can exclude
-    # trees that land on a building without re-reading the GPKG tiles.
-    footprints_path = ctx.data_dir / "building_footprints.json"
+
+def _save_sidecars(
+    frame: SceneFrame, footprints: gpd.GeoDataFrame, objects: list, meshes: list
+) -> dict:
+    """Write the footprint and object sidecars and return the resource output."""
+    frame.data_dir.mkdir(parents=True, exist_ok=True)
+
+    footprints_path = frame.data_dir / "building_footprints.json"
     with open_file(footprints_path, "w") as f:
-        json.dump(footprints_to_sidecar(gdf), f)
-    ctx.assets.building_footprints_file = footprints_path
+        json.dump(footprints_to_sidecar(footprints), f)
     logging.info("Saved building footprints sidecar: %s", footprints_path)
 
-    sidecar_path = ctx.data_dir / "buildings.yml"
+    sidecar_path = frame.data_dir / "buildings.yml"
     with open_file(sidecar_path, "w") as f:
         yaml.safe_dump(
             {"objects": objects},
@@ -144,5 +167,4 @@ def process_target_buildings(ctx: SceneResourceContext) -> Optional[Path]:
             indent=2,
         )
 
-    ctx.assets.buildings_objects_file = sidecar_path
-    return sidecar_path
+    return {"objects": sidecar_path, "footprints": footprints_path, "meshes": meshes}

@@ -723,7 +723,7 @@ class TestConfig:
 
 
 class TestPipelineWiring:
-    """Conditional resource wiring and the matched-materials sidecar context property."""
+    """Conditional resource wiring and the matched-materials sidecar reader."""
 
     def test_sentinel2_resource_registered_only_when_configured(
         self, make_minimal_config
@@ -742,38 +742,19 @@ class TestPipelineWiring:
         assert deps_with["target_sentinel2"] == ["target_landcover"]
         assert "target_sentinel2" in deps_with["target_texture"]
 
-    def test_matched_materials_property_reads_sidecar(
-        self, make_minimal_config, tmp_path
-    ):
-        from s2gos_generator.core.context import SceneResourceContext
-
-        ctx = SceneResourceContext(
-            make_minimal_config(spectral_matching=_valid(landcover_classes=[30]))
+    def test_matched_materials_sidecar_reader(self):
+        from s2gos_generator.processors.spectral.diversify import (
+            matched_materials_from_sidecar,
         )
 
-        # No sidecar -> empty.
-        assert ctx.matched_materials == {}
-
-        sidecar = tmp_path / "matched_materials.json"
-        sidecar.write_text(
-            json.dumps(
-                {
-                    "version": 1,
-                    "materials": {"sand": {"type": "diffuse"}},
-                    "material_indices": {"sand": 12},
-                    "source_landcover_classes": [30],
-                }
-            )
+        loaded = matched_materials_from_sidecar(
+            {
+                "version": 1,
+                "materials": {"sand": {"type": "diffuse"}},
+                "material_indices": {"sand": 12},
+                "source_landcover_classes": [30],
+            }
         )
-        ctx.assets.matched_materials_file = sidecar
-        ctx._matched_materials = None  # reset lazy cache
-
-        loaded = ctx.matched_materials
         assert loaded["materials"] == {"sand": {"type": "diffuse"}}
         assert loaded["material_indices"] == {"sand": 12}
-
-        bad = tmp_path / "bad.json"
-        bad.write_text(json.dumps({"version": 99, "materials": {}}))
-        ctx.assets.matched_materials_file = bad
-        ctx._matched_materials = None  # reset lazy cache
-        assert ctx.matched_materials == {}
+        assert matched_materials_from_sidecar({"version": 99, "materials": {}}) == {}

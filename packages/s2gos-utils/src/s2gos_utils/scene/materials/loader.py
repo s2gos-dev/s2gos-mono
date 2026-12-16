@@ -53,23 +53,35 @@ class MaterialConfigLoader:
 
         return self._config_cache
 
+    def load_resolved_config(self) -> Dict[str, Any]:
+        """Load the configuration with spectral file paths made absolute.
+
+        Returns:
+            ``{"landcover_mapping": {class: material id}, "materials": {material id:
+            definition}}``, independent of where the file lives.
+        """
+        config = self._load_config()
+        base_dir = UPath(self.config_path).parent if self.config_path else None
+        return {
+            "landcover_mapping": dict(config.get("landcover_mapping", {})),
+            "materials": {
+                material_id: self._resolve_spectral_paths(material_config, base_dir)
+                for material_id, material_config in config["materials"].items()
+            },
+        }
+
     def load_materials(self) -> Dict[str, Material]:
         """Load all materials from the configuration file.
 
         Returns:
             Dictionary mapping material names to Material instances
         """
-        config = self._load_config()
-        materials = {}
-
-        # Get base directory for resolving relative paths
-        base_dir = UPath(self.config_path).parent if self.config_path else None
-
-        for material_id, material_config in config["materials"].items():
-            resolved_config = self._resolve_spectral_paths(material_config, base_dir)
-            materials[material_id] = Material.from_dict(resolved_config, id=material_id)
-
-        return materials
+        return {
+            material_id: Material.from_dict(definition, id=material_id)
+            for material_id, definition in self.load_resolved_config()[
+                "materials"
+            ].items()
+        }
 
     def _resolve_spectral_paths(
         self, material_config: Dict[str, Any], base_dir: Optional[UPath]

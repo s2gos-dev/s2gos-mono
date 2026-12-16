@@ -15,9 +15,6 @@ class HamsterConfig(BaseModel):
     enabled: bool = Field(True, description="Enable HAMSTER albedo for baresoil")
     data_path: PathRef = Field(..., description="Path to HAMSTER NetCDF data file")
     variable_name: str = Field("albedo", description="Variable name in NetCDF file")
-    fallback_on_error: bool = Field(
-        True, description="Fall back to standard baresoil material on errors"
-    )
 
     model_config = {
         "arbitrary_types_allowed": True,

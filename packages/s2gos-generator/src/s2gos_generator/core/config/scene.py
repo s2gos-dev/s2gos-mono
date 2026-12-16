@@ -353,20 +353,17 @@ class SceneGenConfig(BaseModel):
         self,
         data_path: PathRef,
         variable_name: str = "albedo",
-        fallback_on_error: bool = True,
     ):
         """Enable HAMSTER albedo data for baresoil material replacement.
 
         Args:
             data_path: Path to HAMSTER NetCDF data file
             variable_name: Variable name in NetCDF file (default: "albedo")
-            fallback_on_error: Fall back to standard baresoil material on errors
         """
         self.hamster = HamsterConfig(
             enabled=True,
             data_path=data_path,
             variable_name=variable_name,
-            fallback_on_error=fallback_on_error,
         )
 
     def disable_hamster_albedo(self):

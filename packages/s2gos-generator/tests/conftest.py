@@ -1,8 +1,11 @@
 """Shared pytest fixtures for s2gos-generator tests."""
 
+from pathlib import Path
 from typing import Any, Dict
 
 import pytest
+
+PACKAGED_MATERIALS = Path(__file__).parents[1] / "resources" / "data" / "materials.json"
 
 
 @pytest.fixture
@@ -114,7 +117,6 @@ def make_minimal_config(tmp_path, mock_path_validation):
         (tmp_path / "dem").mkdir(exist_ok=True)
         (tmp_path / "landcover_index.feather").touch()
         (tmp_path / "landcover").mkdir(exist_ok=True)
-        (tmp_path / "materials.json").touch()
         (tmp_path / "output").mkdir(exist_ok=True)
 
         dem_dataset = IndexedGeoTiff(
@@ -134,7 +136,7 @@ def make_minimal_config(tmp_path, mock_path_validation):
             data_sources={
                 "dem": dem_dataset,
                 "landcover": landcover_dataset,
-                "material_config_path": PathRef(tmp_path / "materials.json", None),
+                "material_config_path": PathRef(PACKAGED_MATERIALS, None),
             },
             output_dir=PathRef(tmp_path / "output", None),
             **kwargs,

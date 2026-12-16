@@ -1,27 +1,33 @@
-from pathlib import Path
-from typing import Any, Callable, Dict, List, Optional
-
-from .context import SceneResourceContext
+from dataclasses import dataclass, field
+from typing import Any, Callable, Dict, List
 
 
+@dataclass
 class Resource:
-    """Represents a single resource with dependencies."""
+    """One step of the generation DAG.
 
-    def __init__(
-        self,
-        id: str,
-        dependencies: List[str],
-        func: Callable,
-        optional_deps: Optional[List[str]] = None,
-    ):
-        self.id = id
-        self.dependencies = list(dependencies or [])
-        self.optional_deps = list(optional_deps or [])
-        self.func = func
+    ``func`` is called as ``func(frame, **params, **inputs)``, where each entry of
+    ``inputs`` maps a parameter name of ``func`` to the id of the resource whose
+    output it receives. ``params`` must be JSON-serialisable through pydantic.
 
-    def __call__(self, ctx: SceneResourceContext) -> Optional[Path]:
-        """Execute the resource function."""
-        return self.func(ctx)
+    ``func`` returns paths to the files it wrote, plain values, or lists and dicts
+    of those, empty when there is nothing to produce. It raises on failure and
+    never returns ``None``.
+
+    ``version`` is part of the cache key: bump it when the function's output
+    changes for the same arguments.
+    """
+
+    id: str
+    func: Callable[..., Any]
+    params: Dict[str, Any] = field(default_factory=dict)
+    inputs: Dict[str, str] = field(default_factory=dict)
+    version: str = ""
+
+    @property
+    def dependencies(self) -> List[str]:
+        """Ids of the resources this one reads."""
+        return list(self.inputs.values())
 
 
 class ResourceRegistry:
@@ -33,21 +39,14 @@ class ResourceRegistry:
     def register(
         self,
         id: str,
-        dependencies: List[str],
-        func: Callable,
+        func: Callable[..., Any],
         *,
-        optional: Optional[List[str]] = None,
-    ):
-        """Register a resource explicitly.
-
-        Args:
-            id: Unique resource identifier.
-            dependencies: Required dependencies that must run before this resource.
-            func: Resource function to execute.
-            optional: Optional dependencies — added to the required list only if
-                they are already registered when ``update_scene_dependencies`` runs.
-        """
-        self.resources[id] = Resource(id, dependencies, func, optional_deps=optional)
+        params: Dict[str, Any] | None = None,
+        inputs: Dict[str, str] | None = None,
+        version: str = "",
+    ) -> None:
+        """Register a resource, replacing any resource with the same id."""
+        self.resources[id] = Resource(id, func, params or {}, inputs or {}, version)
 
     def get_resource(self, id: str) -> Resource:
         """Get a resource by ID."""
@@ -94,75 +93,3 @@ class ResourceRegistry:
                 visit(resource_id)
 
         return result
-
-    def _categorize_resource(self, resource_id: str) -> str:
-        """Categorize a resource by its ID."""
-        if resource_id in {
-            "scene_description",
-            "target_dem",
-            "target_landcover",
-            "target_mesh",
-            "target_texture",
-        }:
-            return "core"
-        elif resource_id.startswith("buffer_"):
-            return "buffer"
-        elif resource_id.startswith("background_"):
-            return "background"
-        else:
-            return "optional"
-
-    def update_scene_dependencies(self):
-        """Resolve optional deps and update scene_description dependencies."""
-        # Wire optional deps
-        for resource in self.resources.values():
-            for opt in resource.optional_deps:
-                if opt in self.resources and opt not in resource.dependencies:
-                    resource.dependencies.append(opt)
-
-        if "scene_description" not in self.resources:
-            return
-
-        # Base dependencies that are always required
-        base_dependencies = ["target_mesh", "target_texture"]
-
-        # Dynamically find optional dependencies that contribute to scene
-        optional_dependencies = []
-        for resource_id in self.resources:
-            if resource_id == "scene_description":
-                continue
-
-            category = self._categorize_resource(resource_id)
-            # Include buffer/background meshes and textures, plus optional resources
-            if (
-                category in ["buffer", "background"]
-                and resource_id.endswith(("_mesh", "_texture"))
-            ) or category == "optional":
-                optional_dependencies.append(resource_id)
-
-        # Update scene_description dependencies
-        scene_resource = self.resources["scene_description"]
-        scene_resource.dependencies = base_dependencies + optional_dependencies
-
-
-class DAGExecutor:
-    """Executes resources in dependency order."""
-
-    def __init__(self, registry: ResourceRegistry):
-        self.registry = registry
-
-    def execute(self, context: SceneResourceContext) -> Dict[str, Any]:
-        """Execute all resources in dependency order."""
-        execution_order = self.registry.get_execution_order()
-        results = {}
-
-        for resource_id in execution_order:
-            try:
-                resource = self.registry.get_resource(resource_id)
-                context.dependency_outputs = results
-                result = resource(context)
-                results[resource_id] = result
-            except Exception as e:
-                raise RuntimeError(f"Resource '{resource_id}' failed: {e}") from e
-
-        return results

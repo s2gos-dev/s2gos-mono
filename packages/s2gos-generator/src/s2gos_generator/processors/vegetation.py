@@ -138,6 +138,10 @@ def _process_vegetation_with_shared_datasets(
         logging.info("No species configured for vegetation - skipping")
         return []
 
+    # Same sequences as seeding the global generators, without touching them.
+    rng = random.Random(vegetation_config.random_seed)
+    np_rng = np.random.RandomState(vegetation_config.random_seed)
+
     logging.info(
         f"Processing vegetation with {len(vegetation_config.landcover_species_mapping)} landcover classes"
     )
@@ -201,6 +205,7 @@ def _process_vegetation_with_shared_datasets(
                 x_resolution,
                 y_resolution,
                 pixel_area_ha,
+                rng,
             )
 
             all_vegetation_instances.extend(landcover_instances)
@@ -223,6 +228,8 @@ def _process_vegetation_with_shared_datasets(
                         x_resolution,
                         y_resolution,
                         pixel_area_ha,
+                        rng,
+                        np_rng,
                     )
                     all_vegetation_instances.extend(spillover_instances)
 
@@ -245,7 +252,7 @@ def _process_vegetation_with_shared_datasets(
         if vegetation_config.min_spacing > 0 and len(all_vegetation_instances) > 1:
             logging.info("Applying optimized spacing filter across all species...")
             # Shuffle so no species has systematic priority in spacing conflicts.
-            random.shuffle(all_vegetation_instances)
+            rng.shuffle(all_vegetation_instances)
             all_vegetation_instances = _apply_spacing_filter_optimized(
                 all_vegetation_instances, vegetation_config.min_spacing
             )
@@ -257,12 +264,12 @@ def _process_vegetation_with_shared_datasets(
         for instance in all_vegetation_instances:
             vegetation_instance = {
                 "position": [instance["x"], instance["y"], instance["elevation"]],
-                "rotation": random.uniform(0, vegetation_config.rotation_range),
-                "scale": random.uniform(instance["scale_min"], instance["scale_max"]),
-                "tilt_x": random.uniform(
+                "rotation": rng.uniform(0, vegetation_config.rotation_range),
+                "scale": rng.uniform(instance["scale_min"], instance["scale_max"]),
+                "tilt_x": rng.uniform(
                     -vegetation_config.tilt_range, vegetation_config.tilt_range
                 ),
-                "tilt_y": random.uniform(
+                "tilt_y": rng.uniform(
                     -vegetation_config.tilt_range, vegetation_config.tilt_range
                 ),
                 "species": instance["species"],
@@ -287,6 +294,7 @@ def _process_landcover_species(
     x_resolution,
     y_resolution,
     pixel_area_ha,
+    rng: random.Random,
 ) -> List[Dict[str, Any]]:
     """Process all species for a specific landcover class.
 
@@ -313,7 +321,7 @@ def _process_landcover_species(
 
         for species in species_list:
             base_instances_per_pixel = species.density_per_hectare * pixel_area_ha
-            variation = vegetation_config.density_variation * random.uniform(-1, 1)
+            variation = vegetation_config.density_variation * rng.uniform(-1, 1)
             instances_per_pixel = max(0, base_instances_per_pixel * (1 + variation))
 
             max_instances_by_spacing = _calculate_max_instances_per_pixel(
@@ -323,7 +331,7 @@ def _process_landcover_species(
 
             n_instances_base = int(instances_per_pixel)
             n_instances_extra = (
-                1 if random.random() < (instances_per_pixel - n_instances_base) else 0
+                1 if rng.random() < (instances_per_pixel - n_instances_base) else 0
             )
             n_instances = n_instances_base + n_instances_extra
 
@@ -336,11 +344,12 @@ def _process_landcover_species(
                     n_instances,
                     species,
                     vegetation_config,
+                    rng,
                 )
                 pixel_instances.extend(species_positions)
 
         if len(pixel_instances) > vegetation_config.max_instances_per_pixel:
-            pixel_instances = random.sample(
+            pixel_instances = rng.sample(
                 pixel_instances, vegetation_config.max_instances_per_pixel
             )
 
@@ -358,6 +367,8 @@ def _process_spillover_vegetation(
     x_resolution: float,
     y_resolution: float,
     pixel_area_ha: float,
+    rng: random.Random,
+    np_rng: np.random.RandomState,
 ) -> List[Dict[str, Any]]:
     """Process spillover vegetation for a species into compatible adjacent landcover classes.
 
@@ -425,7 +436,7 @@ def _process_spillover_vegetation(
         lam = (
             species.density_per_hectare * compat_score * distance_decay * pixel_area_ha
         )
-        n_instances_arr = np.random.poisson(lam)
+        n_instances_arr = np_rng.poisson(lam)
         n_instances_arr = np.minimum(
             n_instances_arr, vegetation_config.max_instances_per_pixel
         )
@@ -447,6 +458,7 @@ def _process_spillover_vegetation(
                     int(n),
                     species,
                     vegetation_config,
+                    rng,
                 )
             )
 
@@ -465,6 +477,7 @@ def _generate_pixel_vegetation_positions(
     n_instances: int,
     species,
     vegetation_config,
+    rng: random.Random,
 ) -> List[Dict[str, Any]]:
     """Generate vegetation positions for a specific species within a pixel.
 
@@ -498,8 +511,8 @@ def _generate_pixel_vegetation_positions(
     while len(positions) < n_instances and attempts < max_attempts:
         attempts += 1
 
-        x = random.uniform(min_x, max_x)
-        y = random.uniform(min_y, max_y)
+        x = rng.uniform(min_x, max_x)
+        y = rng.uniform(min_y, max_y)
 
         too_close = False
         if min_spacing > 0 and positions:
@@ -511,7 +524,7 @@ def _generate_pixel_vegetation_positions(
                     break
 
         if not too_close:
-            selected_asset = random.choices(asset_paths, weights=asset_weights, k=1)[0]
+            selected_asset = rng.choices(asset_paths, weights=asset_weights, k=1)[0]
 
             positions.append(
                 {

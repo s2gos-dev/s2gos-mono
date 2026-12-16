@@ -44,63 +44,67 @@ def _zone_geometry(zone, coordinate_system) -> BaseGeometry:
     raise TypeError(f"Unknown geometry type for zone '{zone.zone_id}': {type(g)}")
 
 
-def _object_zone_geometry(x, y, zone) -> BaseGeometry:
-    from shapely.geometry import Point, box
+def collect_exclusion_zones(config, target: str) -> list:
+    """Every ``ExclusionZone`` in ``config`` that keeps ``target`` out.
 
-    if zone.radius is not None:
-        return Point(x, y).buffer(zone.radius)
-    hw, hh = zone.size[0] / 2, zone.size[1] / 2
-    return box(x - hw, y - hh, x + hw, y + hh)
+    The ``exclusion_zone`` shorthand on ``user_assets`` and ``xml_scenes`` becomes
+    an ordinary circle or box zone centred on the object.
+    """
+    from ..core.config import BoxGeometry, CircleGeometry, ExclusionZone
+
+    def _object_zone(zone_id, center, coord_type, zone):
+        if zone.radius is not None:
+            geometry = CircleGeometry(
+                center=center, coord_type=coord_type, radius=zone.radius
+            )
+        else:
+            geometry = BoxGeometry(
+                center=center,
+                coord_type=coord_type,
+                width=zone.size[0],
+                height=zone.size[1],
+            )
+        return ExclusionZone(zone_id=zone_id, geometry=geometry, excludes=zone.excludes)
+
+    zones = list(config.exclusion_zones)
+    zones += [
+        _object_zone(
+            f"asset_{a.object_id}", a.coordinate, a.coord_type, a.exclusion_zone
+        )
+        for a in config.user_assets
+        if a.exclusion_zone is not None
+    ]
+    zones += [
+        _object_zone(
+            f"xml_scene_{x.object_id_prefix or x.xml_path.upath.stem}",
+            x.base_coordinate,
+            x.coord_type,
+            x.exclusion_zone,
+        )
+        for x in config.xml_scenes
+        if x.exclusion_zone is not None
+    ]
+    return [z for z in zones if target in z.excludes]
 
 
-def resolve_exclusion_zones(config, coordinate_system) -> list[ResolvedExclusionZone]:
-    """Collect every exclusion zone in ``config`` as scene-coordinate geometry.
+def resolve_exclusion_zones(zones, coordinate_system) -> list[ResolvedExclusionZone]:
+    """Turn ``ExclusionZone`` configs into scene-coordinate geometry.
 
-    Sources: ``config.exclusion_zones``, plus the ``exclusion_zone`` shorthand on
-    ``user_assets`` and ``xml_scenes``. A zone that fails to convert is skipped
-    with a warning.
+    A zone that fails to convert is skipped with a warning.
     """
     result: list[ResolvedExclusionZone] = []
-
-    def _add(source, make_geometry, excludes):
+    for zone in zones:
         try:
-            geometry = make_geometry()
+            geometry = _zone_geometry(zone, coordinate_system)
         except Exception as e:
-            logging.warning("Failed to process exclusion zone '%s': %s", source, e)
-            return
-        result.append(ResolvedExclusionZone(source, geometry, frozenset(excludes)))
-        logging.info("Processed exclusion zone '%s'", source)
-
-    for zone in config.exclusion_zones:
-        _add(
-            f"zone_{zone.zone_id}",
-            lambda z=zone: _zone_geometry(z, coordinate_system),
-            zone.excludes,
-        )
-
-    for asset in config.user_assets:
-        if asset.exclusion_zone is None:
+            logging.warning(
+                "Failed to process exclusion zone '%s': %s", zone.zone_id, e
+            )
             continue
-        x, y = _to_scene(asset.coordinate, asset.coord_type, coordinate_system)
-        _add(
-            f"asset_{asset.object_id}",
-            lambda z=asset.exclusion_zone, x=x, y=y: _object_zone_geometry(x, y, z),
-            asset.exclusion_zone.excludes,
+        result.append(
+            ResolvedExclusionZone(zone.zone_id, geometry, frozenset(zone.excludes))
         )
-
-    for xml_scene in config.xml_scenes:
-        if xml_scene.exclusion_zone is None:
-            continue
-        x, y = _to_scene(
-            xml_scene.base_coordinate, xml_scene.coord_type, coordinate_system
-        )
-        name = xml_scene.object_id_prefix or xml_scene.xml_path.upath.stem
-        _add(
-            f"xml_scene_{name}",
-            lambda z=xml_scene.exclusion_zone, x=x, y=y: _object_zone_geometry(x, y, z),
-            xml_scene.exclusion_zone.excludes,
-        )
-
+        logging.info("Processed exclusion zone '%s'", zone.zone_id)
     return result
 
 

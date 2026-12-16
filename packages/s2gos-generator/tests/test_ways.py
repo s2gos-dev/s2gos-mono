@@ -16,11 +16,13 @@ from s2gos_generator.processors.ways import (
     _get_road_width,
     _parse_osm_width,
     fetch_osm_data,
+    load_ways,
     parse_ways,
+    way_polygons_by_material,
     ways_from_sidecar,
     ways_to_sidecar,
 )
-from s2gos_generator.resources.ways import process_target_ways
+from s2gos_generator.resources.ways import process_ways
 
 TABLE = WaysConfig.ROAD_TYPE_TABLE
 RAIL_TABLE = WaysConfig.RAILWAY_TYPE_TABLE
@@ -332,11 +334,12 @@ class TestWaysConfig:
 
 
 class TestFetchOsmData:
-    def test_malformed_json_file_returns_none(self, tmp_path):
+    def test_malformed_json_file_raises(self, tmp_path):
         bad = tmp_path / "ways.json"
         bad.write_text("not json{")
         cfg = WaysConfig(source="file", file_path=bad)
-        assert fetch_osm_data(cfg, 0.0, 0.0, 1.0, 1.0) is None
+        with pytest.raises(json.JSONDecodeError):
+            fetch_osm_data(cfg, 0.0, 0.0, 1.0, 1.0)
 
 
 def _write_ways_sidecar(path, *, version=1, materials=("asphalt",)):
@@ -365,42 +368,27 @@ def _write_ways_sidecar(path, *, version=1, materials=("asphalt",)):
 
 
 class TestWaysSidecarIntegration:
-    """Round-trip: producing the sidecar (process_target_ways) and reading it back."""
+    """Round-trip: producing the sidecar (process_ways) and reading it back."""
 
-    def test_ctx_ways_reads_back_sidecar(self, make_minimal_config, tmp_path):
-        from s2gos_generator.core.context import SceneResourceContext
-
-        ctx = SceneResourceContext(make_minimal_config())
-        assert ctx.ways == []  # no sidecar -> empty
-
+    def test_load_ways_reads_back_sidecar(self, tmp_path):
         sidecar = tmp_path / "ways.json"
         _write_ways_sidecar(sidecar)
-        ctx.assets.ways_file = sidecar
-        ctx._ways = None  # reset lazy cache
 
-        ways = ctx.ways
+        ways = load_ways(sidecar)
         assert len(ways) == 1
         assert isinstance(ways[0], Way)
         assert ways[0].material == "asphalt"
         assert ways[0].width == 7.0
         assert list(ways[0].centerline.coords) == [(0.0, 0.0), (0.0, 100.0)]
 
-    def test_ctx_ways_rejects_unknown_version(self, make_minimal_config, tmp_path):
-        from s2gos_generator.core.context import SceneResourceContext
-
-        ctx = SceneResourceContext(make_minimal_config())
-        sidecar = tmp_path / "ways.json"
-        _write_ways_sidecar(sidecar, version=99)
-        ctx.assets.ways_file = sidecar
-        assert ctx.ways == []
-
-    def test_process_target_ways_writes_grouped_sidecar(
+    def test_process_ways_writes_grouped_sidecar(
         self, make_minimal_config, monkeypatch
     ):
-        from s2gos_generator.core.context import SceneResourceContext
+        from s2gos_generator.core.frame import SceneFrame
 
-        ctx = SceneResourceContext(make_minimal_config(ways=WaysConfig(enabled=True)))
-        Path(str(ctx.data_dir)).mkdir(parents=True, exist_ok=True)
+        config = make_minimal_config(ways=WaysConfig(enabled=True))
+        frame = SceneFrame.from_config(config)
+        Path(str(frame.data_dir)).mkdir(parents=True, exist_ok=True)
 
         canned = {
             "elements": [
@@ -427,9 +415,10 @@ class TestWaysSidecarIntegration:
             lambda *a, **k: canned,
         )
 
-        sidecar_path = process_target_ways(ctx)
+        sidecar_path = process_ways(
+            frame, ways_cfg=config.ways, size_km=config.location.aoi_size_km
+        )
         assert sidecar_path is not None
-        assert ctx.assets.ways_file == sidecar_path
 
         data = json.loads(Path(str(sidecar_path)).read_text())
         assert data["version"] == 2
@@ -438,25 +427,21 @@ class TestWaysSidecarIntegration:
 
 
 class TestWayPolygonsPaintOrder:
-    """apply_ways() paints way_polygons_by_material.items() in dict order,
+    """apply_ways() paints way_polygons_by_material() items in dict order,
     overwriting earlier materials with later ones at shared pixels -- so the
     dict must be ordered by real-world paint priority, not sidecar order."""
 
     def test_dict_order_follows_material_paint_priority_not_sidecar_order(
-        self, make_minimal_config, tmp_path
+        self, tmp_path
     ):
-        from s2gos_generator.core.context import SceneResourceContext
-
         # Sidecar lists gravel_road before asphalt -- the opposite of paint
         # priority -- to prove the property doesn't just preserve input order.
         sidecar = tmp_path / "ways.json"
         _write_ways_sidecar(
             sidecar, materials=["gravel_road", "grassland", "asphalt", "baresoil"]
         )
-        ctx = SceneResourceContext(make_minimal_config())
-        ctx.assets.ways_file = sidecar
 
-        ordered = list(ctx.way_polygons_by_material.keys())
+        ordered = list(way_polygons_by_material(load_ways(sidecar)))
         assert ordered == [
             m for m in WaysConfig.MATERIAL_PAINT_PRIORITY if m in ordered
         ]
@@ -464,15 +449,11 @@ class TestWayPolygonsPaintOrder:
         # any overlap with the other, lower-priority materials.
         assert ordered[-1] == "asphalt"
 
-    def test_unknown_material_painted_first(self, make_minimal_config, tmp_path):
-        from s2gos_generator.core.context import SceneResourceContext
-
+    def test_unknown_material_painted_first(self, tmp_path):
         sidecar = tmp_path / "ways.json"
         _write_ways_sidecar(sidecar, materials=["asphalt", "custom_material"])
-        ctx = SceneResourceContext(make_minimal_config())
-        ctx.assets.ways_file = sidecar
 
-        ordered = list(ctx.way_polygons_by_material.keys())
+        ordered = list(way_polygons_by_material(load_ways(sidecar)))
         assert ordered[0] == "custom_material"
 
 
@@ -492,7 +473,7 @@ class TestWaysWiring:
         )
         deps_with = with_ways.get_resource_dependencies()
         assert deps_with["target_ways"] == []
-        # Resolved as an optional dependency of the mesh and texture steps.
+        # Bound as an optional input of the mesh and texture steps.
         assert "target_ways" in deps_with["target_mesh"]
         assert "target_ways" in deps_with["target_texture"]
 

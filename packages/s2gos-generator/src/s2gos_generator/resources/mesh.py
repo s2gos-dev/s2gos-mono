@@ -1,52 +1,58 @@
-"""3D mesh generation resources."""
+"""3D terrain mesh resources."""
 
 import logging
-from pathlib import Path
 from typing import Optional
 
 import trimesh
 import xarray as xr
 from s2gos_utils.io.paths import expand_mapper
+from upath import UPath
 
-from ..core.context import SceneResourceContext
+from ..core.frame import SceneFrame
 from ..processors.terrain_mesh import MeshGenerator, TerraformOperation
 from ..processors.terrain_mesh.surround import build_buffer_strips_mesh
 
 
-def generate_target_mesh(ctx: SceneResourceContext) -> Optional[Path]:
-    """Generate 3D mesh from target area DEM data.
+def generate_target_mesh(
+    frame: SceneFrame,
+    *,
+    size_km: float,
+    refinement,
+    handle_dem_nans: bool,
+    ways_cfg=None,
+    dem: UPath,
+    ways: Optional[UPath] = None,
+) -> UPath:
+    """Mesh the target DEM, refined around ways when they are given.
 
     Args:
-        ctx: Scene resource context
+        frame: Scene frame.
+        size_km: Target area side length, for the UV mapping.
+        refinement: ``MeshRefinementConfig``, or ``None`` for a regular grid mesh.
+        handle_dem_nans: How the mesher treats missing elevation.
+        ways_cfg: ``WaysConfig`` holding the way terraforming thresholds.
+        dem: Target DEM zarr.
+        ways: Ways sidecar, terraformed into the mesh when refinement is on.
 
     Returns:
-        Path to the generated target mesh PLY file
+        Path to the target mesh PLY.
     """
-
-    dem_file_path = ctx.dependency_outputs["target_dem"]
-    if dem_file_path is None:
-        raise ValueError("Target DEM file not found from dependencies")
-
     mesh_generator = MeshGenerator()
-    mesh_path = ctx.meshes_dir / f"{ctx.scene_name}_terrain.ply"
+    mesh_path = frame.meshes_dir / f"{frame.scene_name}_terrain.ply"
+    dem_data = xr.open_zarr(expand_mapper(dem))["elevation"]
 
-    dem_dataset = xr.open_zarr(expand_mapper(dem_file_path))
-    dem_data = dem_dataset["elevation"]
-
-    refinement_cfg = ctx.config.mesh_refinement
-
-    if refinement_cfg is not None and refinement_cfg.enabled:
+    if refinement is not None and refinement.enabled:
         operations: list[TerraformOperation] = []
-        if ctx.config.ways is not None and ctx.config.ways.enabled:
-            from ..processors.ways import build_way_terraform_operations
+        if ways is not None:
+            from ..processors.ways import build_way_terraform_operations, load_ways
 
             operations.extend(
                 build_way_terraform_operations(
-                    ctx.ways,
+                    load_ways(ways),
                     dem_data,
-                    transition_buffer_m=refinement_cfg.transition_buffer_m,
-                    gradient_threshold=ctx.config.ways.mesh_gradient_threshold,
-                    thin_way_skip_m=ctx.config.ways.mesh_thin_way_skip_m,
+                    transition_buffer_m=refinement.transition_buffer_m,
+                    gradient_threshold=ways_cfg.mesh_gradient_threshold,
+                    thin_way_skip_m=ways_cfg.mesh_thin_way_skip_m,
                 )
             )
 
@@ -54,50 +60,40 @@ def generate_target_mesh(ctx: SceneResourceContext) -> Optional[Path]:
             logging.info(
                 "Adaptive mesh refinement: %d operation(s), max_depth=%d",
                 len(operations),
-                refinement_cfg.max_depth,
+                refinement.max_depth,
             )
         else:
             logging.info(
                 "Adaptive mesh refinement: decimation only (no feature operations)"
             )
         mesh = mesh_generator.adaptive_dem_to_mesh(
-            dem_data,
-            operations,
-            refinement_cfg,
-            handle_nans=ctx.config.processing.handle_dem_nans,
+            dem_data, operations, refinement, handle_nans=handle_dem_nans
         )
     else:
-        mesh = mesh_generator.dem_to_mesh(
-            dem_data,
-            handle_nans=ctx.config.processing.handle_dem_nans,
-        )
+        mesh = mesh_generator.dem_to_mesh(dem_data, handle_nans=handle_dem_nans)
 
-    mesh = mesh_generator.add_uv_coordinates(mesh, ctx.aoi_size_km * 1000.0)
+    mesh = mesh_generator.add_uv_coordinates(mesh, size_km * 1000.0)
     mesh_generator.save_mesh(mesh, mesh_path)
-    ctx.assets.mesh_file = mesh_path
-
     logging.info("Target mesh: %s", mesh_path)
     return mesh_path
 
 
-def generate_buffer_mesh(ctx: SceneResourceContext) -> Optional[Path]:
-    """Generate the buffer mesh as four strips around the target mesh."""
-    buffer_dem_file_path = ctx.dependency_outputs["buffer_dem"]
-    if buffer_dem_file_path is None:
-        raise ValueError("Buffer DEM file not found from dependencies")
+def generate_buffer_mesh(
+    frame: SceneFrame, *, handle_dem_nans: bool, dem: UPath, target_mesh: UPath
+) -> UPath:
+    """Build the buffer mesh as four strips around the target mesh.
 
-    dem_data = xr.open_zarr(expand_mapper(buffer_dem_file_path))["elevation"]
-    with ctx.dependency_outputs["target_mesh"].open("rb") as f:
+    Returns:
+        Path to the buffer mesh PLY.
+    """
+    dem_data = xr.open_zarr(expand_mapper(dem))["elevation"]
+    with target_mesh.open("rb") as f:
         target_vertices = trimesh.load(f, file_type="ply", process=False).vertices
 
     mesh = build_buffer_strips_mesh(
-        dem_data,
-        target_vertices,
-        handle_nans=ctx.config.processing.handle_dem_nans,
+        dem_data, target_vertices, handle_nans=handle_dem_nans
     )
 
-    mesh_path = ctx.meshes_dir / f"{ctx.scene_name}_buffer_terrain.ply"
+    mesh_path = frame.meshes_dir / f"{frame.scene_name}_buffer_terrain.ply"
     MeshGenerator().save_mesh(mesh, mesh_path)
-    ctx.assets.buffer_mesh_file = mesh_path
-
     return mesh_path

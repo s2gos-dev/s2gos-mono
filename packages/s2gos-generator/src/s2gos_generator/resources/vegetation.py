@@ -1,15 +1,16 @@
 """Vegetation placement resource."""
 
+import json
 import logging
-import random
-from typing import Any, Dict, List, Tuple
+from typing import Any, Dict, List, Optional, Tuple
 
-import numpy as np
 import yaml
 from s2gos_utils.io.paths import exists, open_file
+from upath import UPath
 
-from ..core.context import SceneResourceContext
 from ..core.exceptions import DataNotFoundError
+from ..core.frame import SceneFrame
+from ..processors.exclusion import resolve_exclusion_zones
 from ..processors.vegetation import (
     _filter_by_buildings,
     _filter_by_exclusion_zones,
@@ -19,107 +20,105 @@ from ..processors.vegetation import (
 )
 
 
-def process_target_vegetation(
-    ctx: SceneResourceContext,
-) -> Any:
-    """Process multi-species vegetation placement using landcover data.
+def process_vegetation(
+    frame: SceneFrame,
+    *,
+    vegetation_cfg,
+    exclusion_zones: list,
+    landcover: UPath,
+    dem: UPath,
+    ways: Optional[UPath] = None,
+    buildings: Optional[dict] = None,
+) -> dict:
+    """Place vegetation instances from the landcover classes.
 
     Args:
-        ctx: Scene resource context
+        frame: Scene frame.
+        vegetation_cfg: ``VegetationPlacementConfig``.
+        exclusion_zones: ``ExclusionZone``s that keep vegetation out.
+        landcover: Target landcover zarr.
+        dem: Target DEM zarr.
+        ways: Ways sidecar, kept clear of vegetation.
+        buildings: Buildings output, whose footprints are kept clear.
 
     Returns:
-        List of vegetation placement dictionaries with position, rotation, species data.
-        Returns empty list if vegetation is disabled or not configured.
+        ``{"objects": sidecar, "data_files": [npy, ...], "meshes": [PLY, ...]}``,
+        all empty when nothing is placed.
 
     Raises:
-        DataNotFoundError: If required landcover or DEM data is missing
+        DataNotFoundError: If the landcover or DEM file is missing.
     """
-    vegetation_config = ctx.config.vegetation_placement
-    if vegetation_config is None or not vegetation_config.enabled:
-        logging.info("Vegetation disabled - skipping vegetation placement")
-        return None
-
-    if vegetation_config.random_seed is not None:
-        random.seed(vegetation_config.random_seed)
-        np.random.seed(vegetation_config.random_seed)
-        logging.info(
-            "Random seed set to %s for reproducible generation",
-            vegetation_config.random_seed,
-        )
-
-    landcover_path = ctx.dependency_outputs.get("target_landcover")
-    dem_path = ctx.dependency_outputs.get("target_dem")
-
-    if landcover_path is None:
-        raise DataNotFoundError(
-            "Landcover data not available for vegetation placement. "
-            "Ensure target_landcover resource is enabled and processed."
-        )
-
-    if dem_path is None:
-        raise DataNotFoundError(
-            "DEM data not available for vegetation placement. "
-            "Ensure target_dem resource is enabled and processed."
-        )
-
-    if not exists(landcover_path):
-        raise DataNotFoundError(f"Landcover file not found: {landcover_path}")
-    if not exists(dem_path):
-        raise DataNotFoundError(f"DEM file not found: {dem_path}")
+    if not exists(landcover):
+        raise DataNotFoundError(f"Landcover file not found: {landcover}")
+    if not exists(dem):
+        raise DataNotFoundError(f"DEM file not found: {dem}")
 
     vegetation_instances = _process_vegetation_with_shared_datasets(
-        landcover_path, dem_path, vegetation_config
+        landcover, dem, vegetation_cfg
     )
 
     vegetation_instances = _filter_by_exclusion_zones(
-        vegetation_instances, ctx.exclusion_zones_for("vegetation")
-    )
-
-    way_exclusion = ctx.config.vegetation_placement.way_exclusion
-    vegetation_instances = _filter_by_ways(
         vegetation_instances,
-        ctx.ways,
-        enabled=way_exclusion.enabled,
-        buffer_m=way_exclusion.buffer_m,
+        resolve_exclusion_zones(exclusion_zones, frame.coordinate_system),
     )
 
-    building_exclusion = ctx.config.vegetation_placement.building_exclusion
-    vegetation_instances = _filter_by_buildings(
-        vegetation_instances,
-        ctx.building_footprints,
-        enabled=building_exclusion.enabled,
-        buffer_m=building_exclusion.buffer_m,
+    if ways is not None:
+        from ..processors.ways import load_ways
+
+        vegetation_instances = _filter_by_ways(
+            vegetation_instances,
+            load_ways(ways),
+            enabled=vegetation_cfg.way_exclusion.enabled,
+            buffer_m=vegetation_cfg.way_exclusion.buffer_m,
+        )
+
+    if buildings is not None:
+        from ..processors.buildings import footprints_from_sidecar
+
+        with open_file(buildings["footprints"], "r") as f:
+            footprints = footprints_from_sidecar(json.load(f))
+        vegetation_instances = _filter_by_buildings(
+            vegetation_instances,
+            footprints,
+            enabled=vegetation_cfg.building_exclusion.enabled,
+            buffer_m=vegetation_cfg.building_exclusion.buffer_m,
+        )
+
+    objects, materials, data_files = _build_vegetation_objects(
+        frame, vegetation_instances
     )
 
-    if not vegetation_instances:
-        return None
+    sidecar_data = {"objects": objects}
+    if materials:
+        sidecar_data["materials"] = materials
+    sidecar_path = frame.data_dir / "vegetation_objects.yml"
+    frame.data_dir.mkdir(parents=True, exist_ok=True)
+    with open_file(sidecar_path, "w") as f:
+        yaml.dump(sidecar_data, f, default_flow_style=False, indent=2)
+    logging.info(f"Saved vegetation objects sidecar: {sidecar_path}")
 
-    vegetation_objects, vegetation_materials = _build_vegetation_objects(
-        vegetation_instances, ctx
+    meshes = sorted(
+        {
+            frame.output_dir / component["filename"]
+            for obj in objects
+            for component in obj.values()
+            if isinstance(component, dict)
+            and str(component.get("filename", "")).startswith("meshes/")
+        },
+        key=str,
     )
-
-    if vegetation_objects:
-        sidecar_data = {"objects": vegetation_objects}
-        if vegetation_materials:
-            sidecar_data["materials"] = vegetation_materials
-        sidecar_path = ctx.data_dir / "vegetation_objects.yml"
-        ctx.data_dir.mkdir(parents=True, exist_ok=True)
-        with open_file(sidecar_path, "w") as f:
-            yaml.dump(sidecar_data, f, default_flow_style=False, indent=2)
-        ctx.assets.vegetation_objects_file = sidecar_path
-        logging.info(f"Saved vegetation objects sidecar: {sidecar_path}")
-
-    return ctx.assets.vegetation_objects_file
+    return {"objects": sidecar_path, "data_files": data_files, "meshes": meshes}
 
 
 def _build_vegetation_objects(
+    frame: SceneFrame,
     vegetation_instances: List[Dict[str, Any]],
-    ctx: SceneResourceContext,
-) -> Tuple[List[Dict[str, Any]], Dict[str, Any]]:
+) -> Tuple[List[Dict[str, Any]], Dict[str, Any], List[UPath]]:
     """Group vegetation instances by species/asset, save .npy binaries, and build SD objects.
 
     Returns:
-        List of SceneDescription-format object dicts (shapegroups + vegetation_collections).
+        SceneDescription-format object dicts (shapegroups + vegetation_collections),
+        their namespaced materials, and the .npy files written.
     """
     from ..processors.xml_importer import create_tree_shapegroup
 
@@ -135,23 +134,25 @@ def _build_vegetation_objects(
     logging.info(f"Found {len(species_groups)} distinct vegetation species groups")
 
     objects: List[Dict[str, Any]] = []
+    data_files: List[UPath] = []
     all_materials: Dict[str, Any] = {}  # namespaced materials for the sidecar
 
     for (species_name, asset_xml), instances in species_groups.items():
         asset_xml_path = asset_xml.upath
         asset_basename = asset_xml_path.stem
 
-        binary_filename = f"{ctx.scene_name}_{species_name}_{asset_basename}.npy"
-        binary_path = ctx.data_dir / binary_filename
-        ctx.data_dir.mkdir(parents=True, exist_ok=True)
+        binary_filename = f"{frame.scene_name}_{species_name}_{asset_basename}.npy"
+        binary_path = frame.data_dir / binary_filename
+        frame.data_dir.mkdir(parents=True, exist_ok=True)
 
         vegetation_metadata = save_vegetation_collection_binary(instances, binary_path)
 
         if vegetation_metadata["count"] == 0:
             continue
+        data_files.append(binary_path)
 
         vegetation_shapegroup, vegetation_materials = create_tree_shapegroup(
-            asset_xml_path, ctx.output_dir
+            asset_xml_path, frame.output_dir
         )
 
         for mat_id, mat_def in vegetation_materials.items():
@@ -178,7 +179,7 @@ def _build_vegetation_objects(
         }
 
         # Relative data_file path from output_dir
-        data_file_rel = str(binary_path.relative_to(ctx.output_dir))
+        data_file_rel = str(binary_path.relative_to(frame.output_dir))
 
         vegetation_collection_obj = {
             "object_id": f"vegetation_collection_{species_name}_{asset_basename}",
@@ -197,4 +198,4 @@ def _build_vegetation_objects(
             f"{vegetation_metadata['count']} instances → {binary_filename}"
         )
 
-    return objects, all_materials
+    return objects, all_materials, data_files

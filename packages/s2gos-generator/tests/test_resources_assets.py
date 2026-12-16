@@ -15,7 +15,10 @@ from s2gos_generator.core.config import (
     PolygonGeometry,
 )
 from s2gos_generator.core.config.assets import UserAssets, XmlSceneConfig
-from s2gos_generator.processors.exclusion import resolve_exclusion_zones
+from s2gos_generator.processors.exclusion import (
+    collect_exclusion_zones,
+    resolve_exclusion_zones,
+)
 
 _PATCH_RESOLVE = "s2gos_generator.core.config.assets.resolve_asset_path"
 _PATCH_MKDIR = "s2gos_utils.io.paths.mkdir"
@@ -115,7 +118,13 @@ class TestXmlSceneConfigValidation:
 
 
 class TestResolveExclusionZones:
-    """resolve_exclusion_zones collects config zones and object shorthand zones."""
+    """collect_exclusion_zones turns object shorthand into zones, and
+    resolve_exclusion_zones turns zones into scene geometry."""
+
+    def _resolve(self, config, coord_system, target="vegetation"):
+        return resolve_exclusion_zones(
+            collect_exclusion_zones(config, target), coord_system
+        )
 
     def _make_coord_system(self):
         cs = MagicMock()
@@ -183,7 +192,7 @@ class TestResolveExclusionZones:
         asset = self._make_user_asset(
             "tree", exclusion_zone=5.0, coordinate=(10.0, 20.0), coord_type="scene"
         )
-        result = resolve_exclusion_zones(
+        result = self._resolve(
             self._make_config(user_assets=[asset]), self._make_coord_system()
         )
 
@@ -199,7 +208,7 @@ class TestResolveExclusionZones:
             coordinate=(0.0, 0.0),
             coord_type="scene",
         )
-        result = resolve_exclusion_zones(
+        result = self._resolve(
             self._make_config(user_assets=[asset]), self._make_coord_system()
         )
 
@@ -211,14 +220,14 @@ class TestResolveExclusionZones:
         asset = self._make_user_asset(
             "tower", exclusion_zone={"radius": 3.0, "excludes": ["buildings"]}
         )
-        result = resolve_exclusion_zones(
-            self._make_config(user_assets=[asset]), self._make_coord_system()
-        )
-        assert result[0].excludes == {"buildings"}
+        config = self._make_config(user_assets=[asset])
+        cs = self._make_coord_system()
+        assert self._resolve(config, cs, "vegetation") == []
+        assert self._resolve(config, cs, "buildings")[0].excludes == {"buildings"}
 
     def test_none_exclusion_zone_skipped(self):
         asset = self._make_user_asset("tree", exclusion_zone=None)
-        result = resolve_exclusion_zones(
+        result = self._resolve(
             self._make_config(user_assets=[asset]), self._make_coord_system()
         )
         assert result == []
@@ -227,7 +236,7 @@ class TestResolveExclusionZones:
         xml_scene = self._make_xml_scene(
             exclusion_zone=4.0, base_coordinate=(3.0, 7.0), coord_type="scene"
         )
-        result = resolve_exclusion_zones(
+        result = self._resolve(
             self._make_config(xml_scenes=[xml_scene]), self._make_coord_system()
         )
 
@@ -257,11 +266,11 @@ class TestResolveExclusionZones:
                 ),
             ),
         ]
-        result = resolve_exclusion_zones(
+        result = self._resolve(
             self._make_config(exclusion_zones=zones), self._make_coord_system()
         )
 
-        assert [z.source for z in result] == ["zone_c", "zone_b", "zone_p"]
+        assert [z.source for z in result] == ["c", "b", "p"]
         assert result[0].geometry.contains(Point(0, 0))
         assert result[1].geometry.bounds == (48.0, 59.0, 52.0, 61.0)
         assert result[1].excludes == {"vegetation"}
@@ -274,7 +283,7 @@ class TestResolveExclusionZones:
         xml_scene = self._make_xml_scene(
             exclusion_zone=3.0, base_coordinate=(0.0, 10.0), coord_type="scene"
         )
-        result = resolve_exclusion_zones(
+        result = self._resolve(
             self._make_config(user_assets=[asset], xml_scenes=[xml_scene]),
             self._make_coord_system(),
         )
@@ -284,9 +293,7 @@ class TestResolveExclusionZones:
         assert "asset_tree" in sources
         assert any(s.startswith("xml_scene_") for s in sources)
 
-    def test_context_exclusion_zones_for_filters_by_target(self):
-        from s2gos_generator.core.context import SceneResourceContext
-
+    def test_collect_filters_by_target(self):
         zones = [
             ExclusionZone(
                 zone_id="all",
@@ -298,16 +305,15 @@ class TestResolveExclusionZones:
                 excludes=["vegetation"],
             ),
         ]
-        ctx = SceneResourceContext.__new__(SceneResourceContext)
-        ctx.config = self._make_config(exclusion_zones=zones)
-        ctx._exclusion_zones = None
-        ctx._coord_system = self._make_coord_system()
+        config = self._make_config(exclusion_zones=zones)
 
-        assert [z.source for z in ctx.exclusion_zones_for("vegetation")] == [
-            "zone_all",
-            "zone_veg",
+        assert [z.zone_id for z in collect_exclusion_zones(config, "vegetation")] == [
+            "all",
+            "veg",
         ]
-        assert [z.source for z in ctx.exclusion_zones_for("buildings")] == ["zone_all"]
+        assert [z.zone_id for z in collect_exclusion_zones(config, "buildings")] == [
+            "all"
+        ]
 
 
 class TestObjectExclusionZoneShorthand:
@@ -345,19 +351,15 @@ class TestObjectExclusionZoneShorthand:
 class TestProcessUserAssets:
     """Tests for process_user_assets actual behavior using real file I/O."""
 
-    def _make_ctx(self, tmp_path, user_assets=None):
-        ctx = MagicMock()
-        ctx.output_dir = tmp_path / "output"
-        ctx.data_dir = tmp_path / "data"
-        ctx.user_assets = user_assets or []
-        ctx.dependency_outputs = {"target_dem": tmp_path / "dem.tif"}
-        cs = MagicMock()
-        cs.scene_to_latlon.return_value = (45.0, 10.0)
-        cs.query_height_from_dem.return_value = 100.0
-        ctx.coordinate_system = cs
-        ctx.assets = MagicMock()
-        ctx.assets.user_assets_file = None
-        return ctx
+    def _run(self, tmp_path, assets):
+        from s2gos_generator.resources.assets import process_user_assets
+
+        frame = MagicMock()
+        frame.output_dir = tmp_path / "output"
+        frame.data_dir = tmp_path / "data"
+        frame.coordinate_system.scene_to_latlon.return_value = (45.0, 10.0)
+        frame.coordinate_system.query_height_from_dem.return_value = 100.0
+        return process_user_assets(frame, assets=assets, dem=tmp_path / "dem.tif")
 
     def _make_asset(self, tmp_path, object_id="tree", material="diffuse"):
         ply = tmp_path / "mesh.ply"
@@ -385,28 +387,18 @@ class TestProcessUserAssets:
             patch(_PATCH_OPEN_FILE, open),
         )
 
-    def test_no_sidecar_when_no_assets(self, tmp_path):
-        from s2gos_generator.resources.assets import process_user_assets
-
-        ctx = self._make_ctx(tmp_path, user_assets=[])
-        with patch(_PATCH_MKDIR, lambda p: Path(p).mkdir(parents=True, exist_ok=True)):
-            result = process_user_assets(ctx)
-
-        assert not (tmp_path / "data" / "user_assets.yml").exists()
-        assert result is None
-
     def test_sidecar_written_with_correct_structure(self, tmp_path):
-        from s2gos_generator.resources.assets import process_user_assets
-
         asset = self._make_asset(tmp_path, object_id="building", material="concrete")
-        ctx = self._make_ctx(tmp_path, user_assets=[asset])
 
         mkdir_patch, copy_patch, open_patch = self._io_patches()
         with mkdir_patch, copy_patch, open_patch:
-            process_user_assets(ctx)
+            result = self._run(tmp_path, [asset])
 
         sidecar = tmp_path / "data" / "user_assets.yml"
-        assert sidecar.exists()
+        assert result == {
+            "objects": sidecar,
+            "meshes": [tmp_path / "output" / "objects" / "building.ply"],
+        }
         data = yaml.safe_load(sidecar.read_text())
         assert "objects" in data
         assert len(data["objects"]) == 1
@@ -417,15 +409,12 @@ class TestProcessUserAssets:
         assert "materials" not in data
 
     def test_inline_material_extracted_to_sidecar(self, tmp_path):
-        from s2gos_generator.resources.assets import process_user_assets
-
         mat_dict = {"type": "diffuse", "reflectance": 0.4}
         asset = self._make_asset(tmp_path, object_id="rock", material=mat_dict)
-        ctx = self._make_ctx(tmp_path, user_assets=[asset])
 
         mkdir_patch, copy_patch, open_patch = self._io_patches()
         with mkdir_patch, copy_patch, open_patch:
-            process_user_assets(ctx)
+            self._run(tmp_path, [asset])
 
         sidecar = tmp_path / "data" / "user_assets.yml"
         data = yaml.safe_load(sidecar.read_text())
@@ -435,13 +424,10 @@ class TestProcessUserAssets:
         assert data["objects"][0]["material"] == "rock_material"
 
     def test_ply_copied_to_objects_dir(self, tmp_path):
-        from s2gos_generator.resources.assets import process_user_assets
-
         asset = self._make_asset(tmp_path, object_id="cactus")
-        ctx = self._make_ctx(tmp_path, user_assets=[asset])
 
         mkdir_patch, copy_patch, open_patch = self._io_patches()
         with mkdir_patch, copy_patch, open_patch:
-            process_user_assets(ctx)
+            self._run(tmp_path, [asset])
 
         assert (tmp_path / "output" / "objects" / "cactus.ply").exists()

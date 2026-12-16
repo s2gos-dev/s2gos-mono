@@ -261,9 +261,7 @@ def build_scene_config(resolved_paths: dict) -> object:
     config.buffer = BufferConfig(size_km=60.0, resolution_m=60.0)
     config.background = BackgroundConfig(size_km=100.0, resolution_m=200.0)
 
-    config.enable_hamster_albedo(
-        resolved_paths["hamster"], "albedo", fallback_on_error=True
-    )
+    config.enable_hamster_albedo(resolved_paths["hamster"], "albedo")
 
     config.region_material_defs["gobabeb_measured_rpv"] = {
         "type": "rpv",

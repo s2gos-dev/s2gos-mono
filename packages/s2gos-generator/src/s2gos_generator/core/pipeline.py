@@ -7,17 +7,20 @@ from typing import Dict, List, Optional
 from s2gos_utils.io.paths import mkdir
 from s2gos_utils.scene import SceneDescription
 
-from .cache import CachedDAGExecutor
+from .cache import DAGExecutor
 from .config import SceneGenConfig
-from .context import SceneResourceContext
+from .frame import SceneFrame
 from .resource_registry import ResourceRegistry
 
 
 class SceneGenerationPipeline:
     """Scene generation pipeline with automatic dependency resolution.
 
-    This pipeline automatically manages dependencies between scene generation
-    steps, ensuring resources are processed in the correct order.
+    This is the only place that reads the
+    [SceneGenConfig][s2gos_generator.core.config.scene.SceneGenConfig]: it binds
+    each resource's parameters from it and wires the resources together.
+    Resources are registered on ``registry`` and can be replaced or added there
+    after :meth:`initialize`.
     """
 
     def __init__(self, config: SceneGenConfig):
@@ -30,7 +33,7 @@ class SceneGenerationPipeline:
         self.xml_assets = []
         self.xml_material_libraries = []
         self.registry = ResourceRegistry()
-        self.executor = CachedDAGExecutor(self.registry)
+        self.executor = DAGExecutor(self.registry)
         self._initialized = False
 
     def initialize(self):
@@ -40,123 +43,265 @@ class SceneGenerationPipeline:
 
         self._process_xml_scenes()
         self._register_resources()
-        self.registry.update_scene_dependencies()
         self._setup_output_directories()
-        self._log_registered_resources()
+        logging.info(
+            "Registered %d resources: %s",
+            len(self.registry.resources),
+            ", ".join(self.registry.get_execution_order()),
+        )
 
         self._initialized = True
         logging.info(f"Pipeline initialized for scene '{self.config.scene_name}'")
 
     def _register_resources(self):
-        """Register all pipeline resources and their inter-dependencies."""
-        # Import resource functions
+        """Register every resource the config asks for, with its params and inputs."""
+        from s2gos_utils.scene.materials import MaterialConfigLoader
+
+        from .materials import build_material_index_map
+        from ..processors.buildings.footprints import SIDECAR_VERSION
+        from ..processors.exclusion import collect_exclusion_zones
+        from ..processors.terrain_data.dem import REGRID_MARGIN_DEG
         from ..resources.assets import process_user_assets
-        from ..resources.buildings import process_target_buildings
-        from ..resources.dem import process_buffer_dem, process_target_dem
+        from ..resources.buildings import process_buildings
+        from ..resources.dem import process_dem
         from ..resources.hamster import process_hamster_data
-        from ..resources.landcover import (
-            process_background_landcover,
-            process_buffer_landcover,
-            process_target_landcover,
-        )
+        from ..resources.landcover import process_landcover
         from ..resources.mesh import generate_buffer_mesh, generate_target_mesh
         from ..resources.scene import create_scene_description
-        from ..resources.texture import (
-            generate_background_texture,
-            generate_buffer_texture,
-            generate_target_texture,
+        from ..resources.sentinel2 import process_sentinel2
+        from ..resources.texture import generate_texture
+        from ..resources.vegetation import process_vegetation
+        from ..resources.ways import process_ways
+
+        c = self.config
+        scene = c.scene_name
+        register = self.registry.register
+
+        def registered(**inputs):
+            return {k: v for k, v in inputs.items() if v in self.registry.resources}
+
+        def suffix(area):
+            return "" if area == "target" else f"_{area}"
+
+        def regions(area):
+            return [r for r in c.material_regions if area in r.applies_to]
+
+        ways_cfg = c.ways if c.ways is not None and c.ways.enabled else None
+        aoi_km = c.location.aoi_size_km
+        material_config = MaterialConfigLoader(
+            c.data_sources.material_config_path.upath
+        ).load_resolved_config()
+        material_index_map = build_material_index_map(
+            material_config["landcover_mapping"], c.material_regions, ways_cfg
         )
-        from ..resources.vegetation import process_target_vegetation
-        from ..resources.ways import process_target_ways
+        dem_params = dict(
+            dataset=c.data_sources.dem,
+            fillna_value=c.processing.dem_fillna_value,
+            flatten_dem=c.processing.flatten_dem,
+        )
+        texture_params = dict(
+            material_index_map=material_index_map,
+            create_preview=c.processing.generate_texture_preview,
+        )
+        areas = {"target": (aoi_km, c.landcover_resolution_m)}
+        if c.buffer is not None:
+            areas["buffer"] = (c.buffer.size_km, c.buffer.resolution_m)
+        if c.background is not None:
+            areas["background"] = (c.background.size_km, c.background.resolution_m)
 
-        # Register resources with their dependencies
+        register(
+            "target_dem",
+            process_dem,
+            params=dict(
+                name=f"dem_{scene}_{c.dem_resolution_m}m",
+                size_km=aoi_km,
+                resolution_m=c.dem_resolution_m,
+                **dem_params,
+            ),
+            version=str(REGRID_MARGIN_DEG),
+        )
+        for area, (size_km, resolution_m) in areas.items():
+            register(
+                f"{area}_landcover",
+                process_landcover,
+                params=dict(
+                    name=f"landcover{suffix(area)}_{scene}_{resolution_m}m",
+                    size_km=size_km,
+                    resolution_m=resolution_m,
+                    dataset=c.data_sources.landcover,
+                ),
+            )
 
-        # Core resources - always included
-        self.registry.register("target_dem", [], process_target_dem)
-        self.registry.register("target_landcover", [], process_target_landcover)
+        if ways_cfg is not None:
+            register(
+                "target_ways",
+                process_ways,
+                params=dict(ways_cfg=ways_cfg, size_km=aoi_km),
+            )
 
-        if self.config.ways is not None and self.config.ways.enabled:
-            self.registry.register("target_ways", [], process_target_ways)
-
-        if self.config.buildings is not None and self.config.buildings.enabled:
-            self.registry.register(
+        if c.buildings is not None and c.buildings.enabled:
+            register(
                 "target_buildings",
-                ["target_dem"],
-                process_target_buildings,
+                process_buildings,
+                params=dict(
+                    buildings_cfg=c.buildings,
+                    building_tiles=getattr(c.data_sources, "building_tiles", None),
+                    size_km=aoi_km,
+                    exclusion_zones=collect_exclusion_zones(c, "buildings"),
+                ),
+                inputs={"dem": "target_dem"},
+                version=str(SIDECAR_VERSION),
             )
 
-        self.registry.register(
+        register(
             "target_mesh",
-            ["target_dem"],
             generate_target_mesh,
-            optional=["target_ways"],
+            params=dict(
+                size_km=aoi_km,
+                refinement=c.mesh_refinement,
+                handle_dem_nans=c.processing.handle_dem_nans,
+                ways_cfg=ways_cfg,
+            ),
+            inputs=registered(dem="target_dem", ways="target_ways"),
         )
 
-        if self.config.spectral_matching is not None:
-            from ..resources.sentinel2 import process_target_sentinel2
-
-            self.registry.register(
-                "target_sentinel2", ["target_landcover"], process_target_sentinel2
+        if c.spectral_matching is not None:
+            register(
+                "target_sentinel2",
+                process_sentinel2,
+                params=dict(spectral_cfg=c.spectral_matching, size_km=aoi_km),
+                inputs={"landcover": "target_landcover"},
             )
 
-        target_texture_deps = ["target_landcover"]
-        if self.config.snow is not None:
-            target_texture_deps.append("target_dem")
-        if self.config.spectral_matching is not None:
-            target_texture_deps.append("target_sentinel2")
-        self.registry.register(
+        register(
             "target_texture",
-            target_texture_deps,
-            generate_target_texture,
-            optional=["target_ways"],
+            generate_texture,
+            params=dict(
+                name=f"{scene}_{c.landcover_resolution_m}m",
+                material_regions=regions("target"),
+                snow_cfg=c.snow,
+                spectral_cfg=c.spectral_matching,
+                texture_resolution_m=c.texture_resolution_m,
+                **texture_params,
+            ),
+            inputs=registered(
+                landcover="target_landcover",
+                dem="target_dem" if c.snow is not None else None,
+                sentinel2="target_sentinel2",
+                ways="target_ways",
+            ),
         )
 
-        if self.config.buffer is not None:
-            self.registry.register("buffer_dem", [], process_buffer_dem)
-            self.registry.register("buffer_landcover", [], process_buffer_landcover)
-            self.registry.register(
-                "buffer_mesh", ["buffer_dem", "target_mesh"], generate_buffer_mesh
+        if c.buffer is not None:
+            register(
+                "buffer_dem",
+                process_dem,
+                params=dict(
+                    name=f"dem_buffer_{scene}_{c.buffer.resolution_m}m",
+                    size_km=c.buffer.size_km,
+                    resolution_m=c.buffer.resolution_m,
+                    **dem_params,
+                ),
+                version=str(REGRID_MARGIN_DEG),
             )
-            buffer_texture_deps = ["buffer_landcover"]
-            if self.config.snow is not None:
-                buffer_texture_deps.append("buffer_dem")
-            self.registry.register(
-                "buffer_texture", buffer_texture_deps, generate_buffer_texture
+            register(
+                "buffer_mesh",
+                generate_buffer_mesh,
+                params=dict(handle_dem_nans=c.processing.handle_dem_nans),
+                inputs={"dem": "buffer_dem", "target_mesh": "target_mesh"},
+            )
+            register(
+                "buffer_texture",
+                generate_texture,
+                params=dict(
+                    name=f"{scene}_buffer_{c.buffer.resolution_m}m",
+                    material_regions=regions("buffer"),
+                    snow_cfg=c.snow,
+                    **texture_params,
+                ),
+                inputs=registered(
+                    landcover="buffer_landcover",
+                    dem="buffer_dem" if c.snow is not None else None,
+                ),
             )
 
-        if self.config.background is not None:
-            self.registry.register(
-                "background_landcover", [], process_background_landcover
-            )
-            self.registry.register(
+        if c.background is not None:
+            register(
                 "background_texture",
-                ["background_landcover"],
-                generate_background_texture,
+                generate_texture,
+                params=dict(
+                    name=f"{scene}_background_{c.background.resolution_m}m",
+                    material_regions=regions("background"),
+                    **texture_params,
+                ),
+                inputs={"landcover": "background_landcover"},
             )
 
-        # Optional resources
-        if self.config.user_assets or self.xml_assets:
-            self.registry.register("user_assets", ["target_dem"], process_user_assets)
+        all_assets = self._get_all_assets()
+        if all_assets:
+            register(
+                "user_assets",
+                process_user_assets,
+                params=dict(assets=all_assets),
+                inputs={"dem": "target_dem"},
+            )
 
-        if self.config.hamster and self.config.hamster.enabled:
-            self.registry.register("hamster_data", [], process_hamster_data)
+        if c.hamster and c.hamster.enabled:
+            register(
+                "hamster_data",
+                process_hamster_data,
+                params=dict(hamster_cfg=c.hamster, areas=areas),
+            )
 
-        if (
-            self.config.vegetation_placement is not None
-            and self.config.vegetation_placement.enabled
-        ):
-            self.registry.register(
+        if c.vegetation_placement is not None and c.vegetation_placement.enabled:
+            register(
                 "target_vegetation",
-                ["target_landcover", "target_dem"],
-                process_target_vegetation,
-                optional=["user_assets", "target_ways", "target_buildings"],
+                process_vegetation,
+                params=dict(
+                    vegetation_cfg=c.vegetation_placement,
+                    exclusion_zones=collect_exclusion_zones(c, "vegetation"),
+                ),
+                inputs=registered(
+                    landcover="target_landcover",
+                    dem="target_dem",
+                    ways="target_ways",
+                    buildings="target_buildings",
+                ),
             )
 
-        # Scene description (dependencies will be updated by update_scene_dependencies)
-        self.registry.register(
+        material_libraries = list(self.xml_material_libraries)
+        if c.region_material_defs:
+            material_libraries.append(c.region_material_defs)
+        register(
             "scene_description",
-            ["target_mesh", "target_texture"],
             create_scene_description,
+            params=dict(
+                aoi_size_km=aoi_km,
+                resolution_m=c.dem_resolution_m,
+                buffer_size_km=c.buffer.size_km if c.buffer is not None else None,
+                background_size_km=(
+                    c.background.size_km if c.background is not None else None
+                ),
+                dem_name=c.data_sources.dem.name,
+                landcover_name=c.data_sources.landcover.name,
+                material_config=material_config,
+                material_index_map=material_index_map,
+                material_libraries=material_libraries,
+                atmosphere_cfg=c.atmosphere,
+            ),
+            inputs=registered(
+                target_dem="target_dem",
+                target_mesh="target_mesh",
+                target_texture="target_texture",
+                buffer_dem="buffer_dem",
+                buffer_mesh="buffer_mesh",
+                buffer_texture="buffer_texture",
+                background_texture="background_texture",
+                hamster="hamster_data",
+                user_assets="user_assets",
+                vegetation="target_vegetation",
+                buildings="target_buildings",
+            ),
         )
 
     def _get_all_assets(self):
@@ -206,45 +351,6 @@ class SceneGenerationPipeline:
         for directory in directories:
             mkdir(directory)
 
-    def _log_registered_resources(self) -> None:
-        if not self.registry.resources:
-            logging.warning("No resources registered!")
-            return
-
-        core_resources = []
-        buffer_resources = []
-        background_resources = []
-        optional_resources = []
-
-        for resource_id in self.registry.resources.keys():
-            category = self.registry._categorize_resource(resource_id)
-            if category == "core":
-                core_resources.append(resource_id)
-            elif category == "buffer":
-                buffer_resources.append(resource_id)
-            elif category == "background":
-                background_resources.append(resource_id)
-            else:
-                optional_resources.append(resource_id)
-
-        total_resources = len(self.registry.resources)
-        logging.info(f"Registered {total_resources} resources:")
-
-        if core_resources:
-            logging.info(f"  Core ({len(core_resources)}): {', '.join(core_resources)}")
-        if buffer_resources:
-            logging.info(
-                f"  Buffer ({len(buffer_resources)}): {', '.join(buffer_resources)}"
-            )
-        if background_resources:
-            logging.info(
-                f"  Background ({len(background_resources)}): {', '.join(background_resources)}"
-            )
-        if optional_resources:
-            logging.info(
-                f"  Optional ({len(optional_resources)}): {', '.join(optional_resources)}"
-            )
-
     def run(self, use_cache: bool = True) -> SceneDescription:
         """Execute the complete scene generation pipeline.
 
@@ -254,47 +360,37 @@ class SceneGenerationPipeline:
         [SceneDescription][s2gos_utils.scene.description.SceneDescription].
 
         Args:
-            use_cache: When ``True`` (default), skip resources whose config
-                hash and output files match the stored manifest.  Set to
-                ``False`` to force a full rebuild.
+            use_cache: When ``True`` (default), skip resources whose cache
+                key matches the stored manifest and whose output files all
+                exist. Set to ``False`` to force a full rebuild.
 
         Returns:
             [SceneDescription][s2gos_utils.scene.description.SceneDescription]
             instance with complete scene configuration.
         """
         self.initialize()
+        frame = SceneFrame.from_config(self.config)
+
+        poly = frame.aoi_polygon(self.config.location.aoi_size_km)
+        logging.info(
+            "AOI polygon: %.1fkm × %.1fkm at (%.6f, %.6f)",
+            self.config.location.aoi_size_km,
+            self.config.location.aoi_size_km,
+            frame.center_lat,
+            frame.center_lon,
+        )
+        for i, (lon, lat) in enumerate(poly.exterior.coords[:-1]):
+            logging.debug("  Corner %d: (%.6f, %.6f)", i + 1, lat, lon)
 
         try:
-            ctx = SceneResourceContext(
-                config=self.config,
-                additional_material_libraries=self.xml_material_libraries,
-                combined_user_assets=self._get_all_assets(),
-            )
-
-            poly = ctx.target_aoi_polygon
-            logging.info(
-                "AOI polygon: %.1fkm × %.1fkm at (%.6f, %.6f)",
-                ctx.aoi_size_km,
-                ctx.aoi_size_km,
-                ctx.center_lat,
-                ctx.center_lon,
-            )
-            for i, (lon, lat) in enumerate(poly.exterior.coords[:-1]):
-                logging.debug("  Corner %d: (%.6f, %.6f)", i + 1, lat, lon)
-
-            # Execute all resources using DAG executor (with optional caching)
-            _ = self.executor.execute(ctx, use_cache=use_cache)
-            scene_description = getattr(ctx, "scene_description", None)
-            if scene_description is None:
-                raise RuntimeError("Scene description not found in pipeline results")
-
-            logging.info(f"Pipeline complete: {scene_description.name}")
-
-            return scene_description
-
+            results = self.executor.execute(frame, use_cache=use_cache)
         except Exception as e:
             logging.error(f"Pipeline failed: {e}")
             raise
+
+        scene_description = SceneDescription.load_yaml(results["scene_description"])
+        logging.info(f"Pipeline complete: {scene_description.name}")
+        return scene_description
 
     def clear_cache(self) -> None:
         """Remove the on-disk cache for this scene.

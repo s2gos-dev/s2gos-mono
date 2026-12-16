@@ -105,7 +105,14 @@ class TestGeneratePixelVegetationPositions:
         center_x, center_y = 100.0, 200.0
         resolution = 30.0
         result = _generate_pixel_vegetation_positions(
-            center_x, center_y, resolution, resolution, 10, species, veg_config
+            center_x,
+            center_y,
+            resolution,
+            resolution,
+            10,
+            species,
+            veg_config,
+            random.Random(0),
         )
         half = resolution / 2.0
         for pos in result:
@@ -117,7 +124,7 @@ class TestGeneratePixelVegetationPositions:
         min_spacing = 5.0
         veg_config = _make_veg_config(min_spacing)
         result = _generate_pixel_vegetation_positions(
-            0.0, 0.0, 60.0, 60.0, 20, species, veg_config
+            0.0, 0.0, 60.0, 60.0, 20, species, veg_config, random.Random(0)
         )
         for i in range(len(result)):
             for j in range(i + 1, len(result)):
@@ -133,7 +140,7 @@ class TestGeneratePixelVegetationPositions:
         veg_config = _make_veg_config(0.0)
         n = 7
         result = _generate_pixel_vegetation_positions(
-            0.0, 0.0, 30.0, 30.0, n, species, veg_config
+            0.0, 0.0, 30.0, 30.0, n, species, veg_config, random.Random(0)
         )
         assert len(result) <= n
 
@@ -141,7 +148,7 @@ class TestGeneratePixelVegetationPositions:
         species = _make_species("oak", 10.0, 35.0)
         veg_config = _make_veg_config(0.0)
         result = _generate_pixel_vegetation_positions(
-            0.0, 0.0, 30.0, 30.0, 0, species, veg_config
+            0.0, 0.0, 30.0, 30.0, 0, species, veg_config, random.Random(0)
         )
         assert result == []
 

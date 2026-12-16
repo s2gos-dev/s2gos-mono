@@ -12,6 +12,7 @@ import urllib.request
 from dataclasses import dataclass
 from typing import Optional
 
+from s2gos_utils.io.paths import open_file
 from shapely.geometry import LineString, MultiLineString, mapping, shape
 
 from .terrain_mesh import GradientFilter, extract_dem
@@ -398,10 +399,14 @@ def parse_ways(
     return ways
 
 
-def fetch_osm_data(
-    ways_cfg, bbox_south, bbox_west, bbox_north, bbox_east
-) -> Optional[dict]:
-    """Fetch or load OSM way data based on config source."""
+def fetch_osm_data(ways_cfg, bbox_south, bbox_west, bbox_north, bbox_east) -> dict:
+    """Fetch or load OSM way data based on config source.
+
+    Raises:
+        WaysFetchError: If the Overpass request fails.
+        OSError, json.JSONDecodeError: If the data file can't be read.
+        ValueError: If the source is unknown.
+    """
     if ways_cfg.source == "overpass":
         logging.info(
             "Fetching ways from Overpass API: bbox=(%.4f, %.4f, %.4f, %.4f)",
@@ -414,15 +419,10 @@ def fetch_osm_data(
 
     if ways_cfg.source == "file":
         logging.info("Loading ways from file: %s", ways_cfg.file_path)
-        try:
-            with open(ways_cfg.file_path, "r") as f:
-                return json.load(f)
-        except (FileNotFoundError, PermissionError, json.JSONDecodeError) as exc:
-            logging.warning("Failed to load way data file: %s", exc)
-            return None
+        with open(ways_cfg.file_path, "r") as f:
+            return json.load(f)
 
-    logging.warning("Unknown way data source: %s", ways_cfg.source)
-    return None
+    raise ValueError(f"Unknown way data source: {ways_cfg.source}")
 
 
 def ways_to_sidecar(ways: list[Way]) -> dict:
@@ -475,6 +475,32 @@ def ways_from_sidecar(data: dict) -> list[Way]:
                 )
             )
     return ways
+
+
+def load_ways(path) -> list[Way]:
+    """Read way segments from a ways sidecar file."""
+    with open_file(path, "r") as f:
+        return ways_from_sidecar(json.load(f))
+
+
+def way_polygons_by_material(ways: list[Way]) -> dict:
+    """Merged way footprints per material, in paint order.
+
+    Each value is the union of the buffered centerlines of that material. Keys
+    follow ``WaysConfig.MATERIAL_PAINT_PRIORITY``, lowest first.
+    """
+    from shapely.ops import unary_union
+
+    from ..core.config import WaysConfig
+
+    by_mat: dict[str, list] = {}
+    for way in ways:
+        poly = way.centerline.buffer(way.width / 2, cap_style="flat")
+        by_mat.setdefault(way.material, []).append(poly)
+
+    priority = WaysConfig.MATERIAL_PAINT_PRIORITY
+    ordered = sorted(by_mat, key=lambda m: priority.index(m) if m in priority else -1)
+    return {mat: unary_union(by_mat[mat]) for mat in ordered}
 
 
 def build_way_terraform_operations(

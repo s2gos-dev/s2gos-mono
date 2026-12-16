@@ -128,7 +128,6 @@ def generation_configs(
     # config.enable_hamster_albedo(
     #     data_path=PathRef("DOY196_Gobabeb.nc"),
     #     variable_name="albedo",
-    #     fallback_on_error=True,
     # )
 
     config.set_atmosphere_molecular(molecular_config)

@@ -2,12 +2,8 @@
 
 from __future__ import annotations
 
-from s2gos_utils.scene.materials import get_landcover_mapping
 
-from .context import SceneResourceContext
-
-
-def landcover_material_to_index(material_config_path) -> dict[str, int]:
+def landcover_material_to_index(landcover_mapping: dict[str, str]) -> dict[str, int]:
     """Return {material_name: texture_index} for all landcover classes.
 
     Indices are derived from the position in the landcover_mapping from the
@@ -15,9 +11,7 @@ def landcover_material_to_index(material_config_path) -> dict[str, int]:
     """
     return {
         material_name: idx
-        for idx, material_name in enumerate(
-            get_landcover_mapping(material_config_path).values()
-        )
+        for idx, material_name in enumerate(landcover_mapping.values())
     }
 
 
@@ -41,21 +35,27 @@ def way_material_candidates(ways_cfg) -> set[str]:
     return candidates
 
 
-def build_material_index_map(ctx: SceneResourceContext) -> dict[str, int]:
+def build_material_index_map(
+    landcover_mapping, material_regions, ways_cfg
+) -> dict[str, int]:
     """Build the complete {material_name: texture_index} map.
 
     Landcover indices (0–N) come from the materials config and match
     TerrainMaterialGenerator. Overlay indices (N+1, N+2, ...) are
     assigned only to materials NOT already covered by landcover,
     ensuring the index sequence is always contiguous.
-    """
-    landcover_map = landcover_material_to_index(
-        ctx.config.data_sources.material_config_path.upath
-    )
 
-    overlay_candidates = set(r.material_name for r in ctx.config.material_regions)
-    if ctx.config.ways is not None and ctx.config.ways.enabled:
-        overlay_candidates |= way_material_candidates(ctx.config.ways)
+    Args:
+        landcover_mapping: ``{landcover class: material}`` from the materials config.
+        material_regions: ``MaterialRegion``s whose materials need an index.
+        ways_cfg: ``WaysConfig`` whose materials need an index, or ``None``
+            when ways are disabled.
+    """
+    landcover_map = landcover_material_to_index(landcover_mapping)
+
+    overlay_candidates = set(r.material_name for r in material_regions)
+    if ways_cfg is not None:
+        overlay_candidates |= way_material_candidates(ways_cfg)
 
     assert landcover_map, "landcover_map must not be empty"
     next_index = max(landcover_map.values()) + 1

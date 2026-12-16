@@ -4,7 +4,7 @@ from datetime import datetime
 from typing import Any, Dict, List, Optional
 
 from s2gos_utils.scene import SceneDescription
-from s2gos_utils.scene.materials import Material, get_landcover_mapping, load_materials
+from s2gos_utils.scene.materials import Material, MaterialConfigLoader
 from upath import UPath
 
 BACKGROUND_DEPTH_M = 1.0
@@ -130,7 +130,7 @@ def create_s2gos_scene(
     buffer_texture_path: Optional[str] = None,
     buffer_size_km: Optional[float] = None,
     output_dir: Optional[UPath] = None,
-    material_config_path: Optional[UPath] = None,
+    material_config: Optional[Dict[str, Any]] = None,
     material_overrides: Optional[Dict[str, Dict[str, Any]]] = None,
     landcover_mapping_overrides: Optional[Dict[str, str]] = None,
     background_selection_texture: Optional[str] = None,
@@ -154,7 +154,8 @@ def create_s2gos_scene(
         buffer_texture_path: Optional path to buffer texture file
         buffer_size_km: Optional buffer size in kilometers
         output_dir: Output directory for the scene
-        material_config_path: Optional path to custom material configuration JSON
+        material_config: Materials config as returned by
+            ``MaterialConfigLoader.load_resolved_config``. Defaults to the packaged one.
         material_overrides: Optional dictionary of material property overrides
         landcover_mapping_overrides: Optional dictionary of landcover-to-material mapping overrides
         background_selection_texture: Optional path to background selection texture file
@@ -169,7 +170,9 @@ def create_s2gos_scene(
         SceneDescription instance with loaded materials and configuration
     """
 
-    material_mapping = get_landcover_mapping(material_config_path)
+    if material_config is None:
+        material_config = MaterialConfigLoader().load_resolved_config()
+    material_mapping = dict(material_config["landcover_mapping"])
 
     if landcover_mapping_overrides:
         material_mapping.update(landcover_mapping_overrides)
@@ -255,7 +258,10 @@ def create_s2gos_scene(
         kwargs.get("atmosphere_config"), terrain_min_elevation
     )
 
-    materials = load_materials(material_config_path)
+    materials = {
+        material_id: Material.from_dict(definition, id=material_id)
+        for material_id, definition in material_config["materials"].items()
+    }
 
     if additional_material_libraries:
         for library in additional_material_libraries:
@@ -282,7 +288,6 @@ def create_s2gos_scene(
         "dem_name": kwargs.get("dem_name"),
         "landcover_name": kwargs.get("landcover_name"),
         "landcover_ids": landcover_ids,
-        "materials_config_path": str(material_config_path),
     }
 
     scene_description = SceneDescription(

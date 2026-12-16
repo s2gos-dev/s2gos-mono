@@ -1,6 +1,4 @@
-from .assets import SceneAssets
 from .config import SceneGenConfig
-from .context import SceneResourceContext
 from .exceptions import (
     ConfigurationError,
     DataNotFoundError,
@@ -10,13 +8,13 @@ from .exceptions import (
     RegridError,
     S2GOSError,
 )
+from .frame import SceneFrame
 from .pipeline import SceneGenerationPipeline
 
 __all__ = [
     "SceneGenConfig",
     "SceneGenerationPipeline",
-    "SceneAssets",
-    "SceneResourceContext",
+    "SceneFrame",
     "S2GOSError",
     "DataNotFoundError",
     "ConfigurationError",
